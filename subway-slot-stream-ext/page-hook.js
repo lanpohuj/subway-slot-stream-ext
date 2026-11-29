@@ -373,6 +373,9 @@
       if (evt.which !== 32) {
         Object.defineProperty(evt, 'which', { get: () => 32 });
       }
+      if (typeof evt.isTrusted === 'undefined') {
+        Object.defineProperty(evt, 'isTrusted', { value: false });
+      }
     } catch (_) {
       // Ignore if non-configurable
     }

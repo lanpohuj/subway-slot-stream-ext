@@ -1,4 +1,4 @@
-/* Step 2 zero-frame masking, top dome, and casino curtain styles */
+/* Step 3 Licensed Casino Crash-Slot HUD, Curtain, Bet Deck & 3D Popups */
 
 html.ss-mask-menus canvas {
   opacity: 0 !important;
@@ -10,6 +10,7 @@ html.ss-run-active canvas {
   pointer-events: auto !important;
 }
 
+/* Top Masking Header Dome */
 #ss-top-mask-bar {
   position: fixed;
   top: 0;
@@ -19,60 +20,232 @@ html.ss-run-active canvas {
   z-index: 99998;
   background: linear-gradient(180deg, #090d16 0%, #0f172a 88%, rgba(15, 23, 42, 0.98) 100%);
   border-bottom: 2px solid rgba(245, 158, 11, 0.4);
-  display: flex;
+  display: grid;
+  grid-template-columns: 1.3fr 1fr 1fr;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 24px;
+  gap: 16px;
+  padding: 10px 24px;
   box-sizing: border-box;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: #f8fafc;
   pointer-events: auto;
+  user-select: none;
 }
 
-#ss-top-mask-bar .ss-top-brand {
-  font-size: 16px;
+.ss-top-left {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ss-provider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+}
+
+.ss-top-brand {
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #fbbf24;
+  white-space: nowrap;
+}
+
+.ss-fair-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: #34d399;
+  font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: #f59e0b;
+  white-space: nowrap;
 }
 
-#ss-cashout-btn {
-  display: none;
-  padding: 12px 22px;
-  border: 0;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
-  color: #ffffff;
-  font-size: 14px;
+.ss-fair-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 8px #10b981;
+}
+
+#ss-history-ribbon {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.ss-history-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
   font-weight: 800;
-  letter-spacing: 0.04em;
-  cursor: pointer;
-  box-shadow: 0 6px 20px rgba(16, 185, 129, 0.35);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  border: 1px solid transparent;
 }
 
-html.ss-run-active:not(.ss-mask-menus) #ss-cashout-btn {
-  display: inline-flex;
+.ss-history-pill.ss-hist-low {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(59, 130, 246, 0.42);
+  color: #60a5fa;
+}
+
+.ss-history-pill.ss-hist-mid {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #34d399;
+}
+
+.ss-history-pill.ss-hist-high {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.6);
+  color: #fbbf24;
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.22);
+}
+
+/* Center Live Multiplier + Payout */
+.ss-top-center {
+  display: flex;
   align-items: center;
   justify-content: center;
+  gap: 20px;
+  padding: 8px 18px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  box-shadow: inset 0 0 20px rgba(56, 189, 248, 0.08);
 }
 
+.ss-metric-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.ss-metric-label {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #94a3b8;
+}
+
+#ss-live-multiplier {
+  font-size: 32px;
+  line-height: 1.1;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  color: #38bdf8;
+  text-shadow: 0 0 16px rgba(56, 189, 248, 0.55);
+}
+
+html.ss-run-active #ss-live-multiplier {
+  color: #fbbf24;
+  text-shadow: 0 0 18px rgba(251, 191, 36, 0.65);
+}
+
+#ss-live-payout {
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  color: #34d399;
+  text-shadow: 0 0 12px rgba(52, 211, 153, 0.45);
+}
+
+/* Right Wallet Card */
+.ss-top-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+#ss-wallet-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(30, 41, 59, 0.96) 0%, rgba(15, 23, 42, 0.98) 100%);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.ss-wallet-icon {
+  width: 24px;
+  height: 24px;
+  color: #fbbf24;
+  flex-shrink: 0;
+}
+
+#ss-balance-value {
+  font-size: 16px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  color: #f8fafc;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+/* Round Curtain (IDLE / WIN / CRASH) */
 #ss-casino-curtain {
   position: fixed;
-  inset: 0;
+  top: 112px;
+  left: 0;
+  right: 0;
+  bottom: 112px;
   z-index: 99999;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 18px;
-  background: radial-gradient(circle at 50% 35%, #1e293b 0%, #090d16 72%);
+  gap: 12px;
+  padding: 24px;
+  box-sizing: border-box;
+  background: radial-gradient(circle at 50% 45%, rgba(30, 41, 59, 0.96) 0%, rgba(9, 13, 22, 0.99) 76%);
   color: #f8fafc;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
   transition: opacity 220ms ease, visibility 220ms ease;
+}
+
+#ss-casino-curtain::before {
+  content: "";
+  position: absolute;
+  width: min(490px, 92vw);
+  height: 310px;
+  border-radius: 22px;
+  background: linear-gradient(160deg, rgba(30, 41, 59, 0.95) 0%, rgba(15, 23, 42, 0.98) 100%);
+  border: 2px solid rgba(245, 158, 11, 0.45);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), 0 0 40px rgba(245, 158, 11, 0.16);
+  z-index: -1;
+}
+
+#ss-casino-curtain[data-curtain-mode="win"]::before {
+  border-color: rgba(251, 191, 36, 0.85);
+  background: linear-gradient(160deg, rgba(66, 32, 6, 0.92) 0%, rgba(15, 23, 42, 0.98) 100%);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.7), 0 0 55px rgba(251, 191, 36, 0.32);
+}
+
+#ss-casino-curtain[data-curtain-mode="crash"]::before {
+  border-color: rgba(239, 68, 68, 0.8);
+  background: linear-gradient(160deg, rgba(69, 10, 10, 0.92) 0%, rgba(15, 23, 42, 0.98) 100%);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.7), 0 0 55px rgba(239, 68, 68, 0.28);
 }
 
 html.ss-mask-menus #ss-casino-curtain {
@@ -83,49 +256,367 @@ html.ss-mask-menus #ss-casino-curtain {
 }
 
 #ss-casino-curtain .ss-curtain-badge {
-  padding: 6px 14px;
+  padding: 5px 14px;
   border-radius: 999px;
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.15);
   color: #fbbf24;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
+}
+
+#ss-casino-curtain[data-curtain-mode="crash"] .ss-curtain-badge {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
 }
 
 #ss-casino-curtain .ss-curtain-title {
   margin: 0;
-  font-size: 30px;
+  font-size: 24px;
   font-weight: 900;
   text-align: center;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: #ffffff;
+}
+
+#ss-casino-curtain .ss-curtain-payout {
+  font-size: 40px;
+  line-height: 1;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  color: #fbbf24;
+  text-shadow: 0 0 24px rgba(251, 191, 36, 0.45);
+}
+
+#ss-casino-curtain[data-curtain-mode="crash"] .ss-curtain-payout {
+  color: #f87171;
+  text-shadow: 0 0 24px rgba(248, 113, 113, 0.45);
+}
+
+#ss-casino-curtain .ss-curtain-mult {
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  font-size: 15px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: #e2e8f0;
 }
 
 #ss-casino-curtain .ss-curtain-subtitle {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   color: #94a3b8;
   text-align: center;
 }
 
 #ss-bet-start-btn {
-  margin-top: 8px;
-  padding: 16px 34px;
+  margin-top: 4px;
+  padding: 14px 32px;
   border: 0;
-  border-radius: 14px;
-  background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+  border-radius: 12px;
+  background: linear-gradient(135deg, #fbbf24 0%, #d97706 100%);
   color: #090d16;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 900;
   letter-spacing: 0.05em;
   text-transform: uppercase;
   cursor: pointer;
-  box-shadow: 0 10px 30px rgba(245, 158, 11, 0.35);
+  box-shadow: 0 10px 28px rgba(245, 158, 11, 0.38);
 }
 
 #ss-bet-start-btn:disabled {
   opacity: 0.65;
   cursor: wait;
+}
+
+/* Bottom Bet Deck */
+#ss-bottom-bet-deck {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 112px;
+  z-index: 100000;
+  background: linear-gradient(0deg, #090d16 0%, #0f172a 92%, rgba(15, 23, 42, 0.96) 100%);
+  border-top: 2px solid rgba(245, 158, 11, 0.35);
+  display: grid;
+  grid-template-columns: 1.45fr 1fr 0.95fr 1.1fr;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 24px;
+  box-sizing: border-box;
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #f8fafc;
+  user-select: none;
+}
+
+.ss-deck-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(30, 41, 59, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.ss-deck-label {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #94a3b8;
+}
+
+.ss-bet-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#ss-bet-input,
+#ss-auto-cashout-input {
+  width: 84px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: #090d16;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.ss-quick-bet-btn,
+.ss-risk-btn {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.9);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.ss-quick-bet-btn:hover,
+.ss-risk-btn:hover {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fbbf24;
+}
+
+.ss-risk-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ss-risk-btn.is-active {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: #f59e0b;
+  color: #fbbf24;
+}
+
+.ss-autocash-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ss-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+#ss-auto-cashout-toggle {
+  width: 38px;
+  height: 22px;
+  accent-color: #10b981;
+  cursor: pointer;
+}
+
+#ss-main-action-btn {
+  width: 100%;
+  height: 76px;
+  border: 0;
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  background: linear-gradient(135deg, #fbbf24 0%, #d97706 100%);
+  color: #090d16;
+  box-shadow: 0 10px 30px rgba(245, 158, 11, 0.35);
+}
+
+#ss-main-action-btn.is-cashout {
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  color: #ffffff;
+  box-shadow: 0 0 28px rgba(16, 185, 129, 0.55);
+  animation: ssPulseCashout 1.1s infinite ease-in-out;
+}
+
+#ss-main-action-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.ss-action-main-text {
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.ss-action-sub-text {
+  font-size: 12px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.88;
+}
+
+@keyframes ssPulseCashout {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.02);
+  }
+}
+
+/* 3D Maneuver Money Popups above Jake */
+#ss-popup-layer {
+  position: fixed;
+  inset: 112px 0 112px 0;
+  z-index: 99997;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.ss-money-popup {
+  position: absolute;
+  top: 44%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-size: 28px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  color: #fbbf24;
+  text-shadow:
+    0 2px 0 #78350f,
+    0 4px 12px rgba(0, 0, 0, 0.85),
+    0 0 22px rgba(251, 191, 36, 0.75);
+  animation: ssPopupFloat 850ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes ssPopupFloat {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -10%) scale(0.75);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.12);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -170%) scale(0.96);
+  }
+}
+
+/* Hidden Streamer Settings Modal (Alt + B) */
+#ss-streamer-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 100002;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(2, 6, 23, 0.78);
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  color: #f8fafc;
+}
+
+#ss-streamer-modal[data-open="true"] {
+  display: flex;
+}
+
+.ss-modal-card {
+  width: 360px;
+  padding: 22px;
+  border-radius: 16px;
+  background: #0f172a;
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ss-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 900;
+  color: #fbbf24;
+}
+
+.ss-modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ss-modal-input {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #090d16;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.ss-currency-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ss-currency-btn {
+  flex: 1;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: #1e293b;
+  color: #e2e8f0;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.ss-currency-btn.is-active {
+  border-color: #fbbf24;
+  background: rgba(245, 158, 11, 0.25);
+  color: #fbbf24;
+}
+
+.ss-modal-save-btn {
+  padding: 10px;
+  border: 0;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 800;
+  cursor: pointer;
 }
