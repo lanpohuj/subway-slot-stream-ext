@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Subway Surfers Casino Slot Stream Engine",
+  "version": "1.0.0",
+  "description": "Transforms Subway Surfers WebGL on testingherokuapp.github.io into a crash-slot stream overlay engine.",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "*://testingherokuapp.github.io/*",
+    "*://*.github.io/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://testingherokuapp.github.io/subwaysurfer*",
+        "*://*.github.io/*subwaysurfer*"
+      ],
+      "js": [
+        "page-hook.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://testingherokuapp.github.io/subwaysurfer*",
+        "*://*.github.io/*subwaysurfer*"
+      ],
+      "js": [
+        "content-slot.js"
+      ],
+      "css": [
+        "slot-styles.css"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "ISOLATED"
+    }
+  ]
+}
