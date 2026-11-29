@@ -180,9 +180,53 @@ function createBrowserSandbox() {
     }
   });
 
+  const elementsById = new Map();
+  let drawImageCalls = 0;
+
+  function makeElement(tagName) {
+    const tag = String(tagName || 'div').toUpperCase();
+    const el = Object.assign(new MockEventTarget(), {
+      tagName: tag,
+      id: '',
+      className: '',
+      width: 0,
+      height: 0,
+      style: {},
+      children: [],
+      parentNode: null,
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        if (child.id) elementsById.set(child.id, child);
+        return child;
+      },
+      getContext(type) {
+        if (type === '2d') {
+          return {
+            drawImage() {
+              drawImageCalls += 1;
+            }
+          };
+        }
+        return null;
+      }
+    });
+    return el;
+  }
+
+  const body = makeElement('body');
   const document = Object.assign(new MockEventTarget(), {
     documentElement: { classList },
+    body,
+    getElementById(id) {
+      if (elementsById.has(id)) return elementsById.get(id);
+      return body.children.find((c) => c.id === id) || null;
+    },
+    createElement(tag) {
+      return makeElement(tag);
+    },
     querySelector(selector) {
+      if (selector === '#ss-3d-freeze-backdrop') return this.getElementById('ss-3d-freeze-backdrop');
       if (selector.includes('canvas')) return canvas;
       return null;
     }
@@ -259,6 +303,7 @@ function createBrowserSandbox() {
     EventTarget: MockEventTarget,
     AudioBufferSourceNode: MockAudioBufferSourceNode,
     KeyboardEvent: MockKeyboardEvent,
+    PointerEvent: MockMouseEvent,
     MouseEvent: MockMouseEvent,
     Uint8Array,
     Math,
@@ -291,6 +336,7 @@ function createBrowserSandbox() {
     classList,
     postedMessages,
     lsMap,
+    getDrawImageCalls: () => drawImageCalls,
     MockAudioBufferSourceNode,
     MockMouseEvent
   };
@@ -339,12 +385,17 @@ async function runTests() {
   env.windowObj.dispatchEvent(new env.sandbox.KeyboardEvent('keydown', { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 }));
   assert.equal(emscriptenReceivedArrowCount, 1, 'Arrows must pass to Emscripten normally');
 
-  // High-Score 20ms brief Space unlock
-  env.windowObj.__subwaySlotSendHighScoreSpace();
-  assert.equal(emscriptenReceivedSpaceCount, 1, 'Single High-Score Space must reach Unity');
-  env.timers.advanceBy(20);
-  assert.equal(env.windowObj.__ssBlockUnitySpace, true, '__ssBlockUnitySpace must re-lock after 20ms');
-  console.log('✓ Emscripten EventTarget.prototype.addEventListener keyCode 32 blocker & 20ms unlock verified');
+  // Two-phase Start Run trigger: 25ms brief Space unlock + PLAY button clicks
+  env.canvas.dispatched.length = 0;
+  env.windowObj.__subwaySlotTriggerUnityStartRun();
+  assert.equal(emscriptenReceivedSpaceCount, 1, 'Single Space must reach Unity during StartRun trigger');
+  assert.ok(
+    env.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.57 && e.clientY === 600 * 0.825),
+    'StartRun trigger must also click green PLAY button'
+  );
+  env.timers.advanceBy(25);
+  assert.equal(env.windowObj.__ssBlockUnitySpace, true, '__ssBlockUnitySpace must re-lock after 25ms');
+  console.log('✓ Emscripten EventTarget.prototype.addEventListener keyCode 32 blocker & 25ms unlock verified');
 
   // 3. Verify single click allowed, dblclick & <400ms rapid repeat click blocked during active run
   env.windowObj.PokiSDK = {
@@ -377,13 +428,13 @@ async function runTests() {
   env.windowObj.dispatchEvent(down2);
   assert.equal(down2.defaultPrevented, true, 'Rapid repeat mousedown (<400ms) must be blocked');
 
-  // 4. Verify PLAY (0.60, 0.89) and Hoverboard X (0.358, 0.252) single clicks
+  // 4. Verify PLAY (0.57, 0.825) & (0.57, 0.88) and Hoverboard X (0.358, 0.252) single clicks
   env.canvas.dispatched.length = 0;
-  env.windowObj.__subwaySlotClickPlay();
-  const playClick = env.canvas.dispatched.find((e) => e.type === 'click');
-  assert.ok(playClick);
-  assert.equal(playClick.clientX, 1000 * 0.60);
-  assert.equal(playClick.clientY, 600 * 0.89);
+  env.windowObj.__subwaySlotTriggerUnityStartRun();
+  env.timers.advanceBy(25);
+  const playClicks = env.canvas.dispatched.filter((e) => e.type === 'click');
+  assert.ok(playClicks.some((c) => c.clientX === 1000 * 0.57 && c.clientY === 600 * 0.825));
+  assert.ok(playClicks.some((c) => c.clientX === 1000 * 0.57 && c.clientY === 600 * 0.88));
 
   env.canvas.dispatched.length = 0;
   env.windowObj.__subwaySlotClickHoverboardClose();
@@ -391,7 +442,39 @@ async function runTests() {
   assert.ok(closeClick);
   assert.equal(closeClick.clientX, 1000 * 0.358);
   assert.equal(closeClick.clientY, 600 * 0.252);
-  console.log('✓ Canvas dblclick/400ms guard, PLAY (0.60, 0.89) & X (0.358, 0.252) verified');
+  console.log('✓ Canvas dblclick/400ms guard, PLAY (0.57, 0.825/0.88) & X (0.358, 0.252) verified');
+
+  // 4b. Verify 3D freeze-frame backdrop (#ss-3d-freeze-backdrop) capture, 0ms gameplayStop mask, and center-white hold
+  const freezeBackdrop = env.document.getElementById('ss-3d-freeze-backdrop');
+  assert.ok(freezeBackdrop, '#ss-3d-freeze-backdrop canvas must be created');
+  const drawsBefore = env.getDrawImageCalls();
+  assert.equal(env.windowObj.__subwaySlotCaptureFreezeFrame(), true, 'Clean active run captures 3D freeze-frame');
+  assert.ok(env.getDrawImageCalls() > drawsBefore);
+
+  env.windowObj.PokiSDK.gameplayStop();
+  assert.equal(freezeBackdrop.style.display, 'block', 'gameplayStop() must show 3D freeze backdrop at 0ms');
+  assert.equal(env.classList.contains('ss-freeze-active'), true);
+
+  // White Score sheet in center keeps freeze backdrop visible even if gameplayStart fires before center clears
+  const whiteScoreBuf = new Uint8Array(64 * 64 * 4);
+  fillRect64(whiteScoreBuf, 0, 0, 63, 63, 155, 120, 85);
+  fillRect64(whiteScoreBuf, 20, 14, 44, 50, 245, 245, 245); // white SaveMe / Score sheet
+  const whiteScan = env.windowObj.__subwaySlotCheckMotionAndModals(whiteScoreBuf);
+  assert.equal(whiteScan.centerHasWhiteModal, true, '9-point center white sheet must be detected');
+  assert.equal(env.windowObj.__subwaySlotCaptureFreezeFrame(), false, 'Must NEVER overwrite freeze backdrop with white Score frame');
+
+  env.windowObj.PokiSDK.gameplayStart();
+  assert.equal(freezeBackdrop.style.display, 'block', 'Freeze backdrop must stay active while center still shows Score sheet');
+
+  // Once center clears of white Score sheet, radar emits UNITY_CENTER_CLEAR and hides freeze backdrop
+  const clearRunBuf = new Uint8Array(64 * 64 * 4);
+  fillRect64(clearRunBuf, 0, 0, 63, 63, 155, 120, 85);
+  env.postedMessages.length = 0;
+  const clearScan = env.windowObj.__subwaySlotCheckMotionAndModals(clearRunBuf);
+  assert.equal(clearScan.centerHasWhiteModal, false);
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'UNITY_CENTER_CLEAR'));
+  assert.equal(freezeBackdrop.style.display, 'none', 'Freeze backdrop must hide once running & center is clear');
+  console.log('✓ #ss-3d-freeze-backdrop, 0ms gameplayStop mask & 9-point white SaveMe/Score hold verified');
 
   // 5. Verify 64x64 Motion, Modal & Radar Detector
   // Frame 1: moving road + center obstacle + upper gold coins on lane 2 (x = 37..43, y = 24..31)

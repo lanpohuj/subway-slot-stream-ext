@@ -777,16 +777,19 @@
       spriteWrapEl.appendChild(svgSprite);
     }
 
-    const labelEl = document.createElement('span');
-    labelEl.className = 'ss-track-token-label';
-    if (kind === 'cashout') {
-      labelEl.textContent = 'ЗАБРАТЬ!';
-    } else if (kind === 'exit') {
-      labelEl.textContent = 'ВЫЙТИ!';
+    let labelEl = null;
+    if (kind === 'cashout' || kind === 'exit') {
+      const playBtnEl = document.createElement('div');
+      playBtnEl.className = 'ss-pickup-play-btn';
+      playBtnEl.textContent = kind === 'cashout' ? '💰 ЗАБРАТЬ!' : '🚪 ВЫЙТИ!';
+      spriteWrapEl.appendChild(playBtnEl);
+      labelEl = playBtnEl;
     } else {
+      labelEl = document.createElement('span');
+      labelEl.className = 'ss-track-token-label';
       labelEl.textContent = `x${value.toFixed(2)}`;
+      spriteWrapEl.appendChild(labelEl);
     }
-    spriteWrapEl.appendChild(labelEl);
 
     const shadowEl = document.createElement('div');
     shadowEl.className = 'ss-track-shadow';
@@ -1628,20 +1631,6 @@
   function prepareNextUnityRun() {
     clearPrepTimers();
     postToMain('START_MENU_AUTOCLICK');
-
-    const t1 = setTimeout(() => {
-      if (currentPipelineState !== STATES.RUNNING_UNMASKED && !(window.__subwaySlotIsRunning && window.__subwaySlotIsRunning())) {
-        postToMain('TRIGGER_UNITY_SPACE');
-      }
-    }, 900);
-
-    const t2 = setTimeout(() => {
-      if (currentPipelineState !== STATES.RUNNING_UNMASKED && !(window.__subwaySlotIsRunning && window.__subwaySlotIsRunning())) {
-        postToMain('TRIGGER_UNITY_SPACE');
-      }
-    }, 1800);
-
-    prepTimers.push(t1, t2);
   }
 
   function enterRunningUnmasked() {
@@ -1712,13 +1701,15 @@
 
     if (unityAlreadyRunning) {
       backgroundSceneRunning = false;
+      postToMain('HIDE_FREEZE_BACKDROP');
       enterRunningUnmasked();
       return true;
     }
 
     currentPipelineState = STATES.STARTING_RUN;
     renderAllUI();
-    postToMain('TRIGGER_UNITY_SPACE');
+    postToMain('SHOW_FREEZE_BACKDROP');
+    postToMain('WAITING_FOR_UNITY_START');
 
     startFallbackTimer = setTimeout(() => {
       if (currentPipelineState === STATES.STARTING_RUN) {
@@ -1769,6 +1760,7 @@
     currentPipelineState = STATES.CASHED_OUT_MASKED;
     setBetArmedAttr(false);
     setMaskState({ masked: true, runActive: false });
+    postToMain('SHOW_FREEZE_BACKDROP');
 
     renderCurtain({
       mode: 'win',
@@ -2026,12 +2018,28 @@
       return;
     }
 
-    if (type === 'RUN_STARTED') {
-      slotState.lastRunTs = ts || Date.now();
-      persistState();
+    if (type === 'UNITY_CENTER_CLEAR') {
+      postToMain('HIDE_FREEZE_BACKDROP');
       if (currentPipelineState === STATES.STARTING_RUN) {
         backgroundSceneRunning = false;
         enterRunningUnmasked();
+      }
+      return;
+    }
+
+    if (type === 'RUN_STARTED') {
+      slotState.lastRunTs = ts || Date.now();
+      persistState();
+      const awaitingClear = Boolean(data.awaitingClearCenter);
+      if (!awaitingClear) {
+        postToMain('HIDE_FREEZE_BACKDROP');
+      }
+      if (currentPipelineState === STATES.STARTING_RUN) {
+        clearStartFallbackTimer();
+        if (!awaitingClear) {
+          backgroundSceneRunning = false;
+          enterRunningUnmasked();
+        }
       } else if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
         backgroundSceneRunning = true;
         setBetArmedAttr(false);
@@ -2048,6 +2056,7 @@
       stopMultiplierLoop();
       setBetArmedAttr(false);
       setMaskState({ masked: true, runActive: false });
+      postToMain('SHOW_FREEZE_BACKDROP');
       slotState.lastCrashTs = ts || Date.now();
 
       if (currentPipelineState === STATES.CASHED_OUT_MASKED || currentPipelineState === STATES.IDLE_MASKED) {

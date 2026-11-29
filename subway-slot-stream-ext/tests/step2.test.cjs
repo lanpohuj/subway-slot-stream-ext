@@ -147,6 +147,12 @@ function createDomMock() {
         }
         return child;
       },
+      getContext(type) {
+        if (type === '2d') {
+          return { drawImage() {} };
+        }
+        return null;
+      },
       click() {
         this.dispatchEvent({ type: 'click', target: this });
       }
@@ -203,6 +209,7 @@ function createDomMock() {
       return elementsById.get(id) || null;
     },
     querySelector(selector) {
+      if (selector === '#ss-3d-freeze-backdrop') return elementsById.get('ss-3d-freeze-backdrop') || null;
       if (selector.includes('canvas')) return canvas;
       return null;
     }
@@ -308,6 +315,7 @@ function createCombinedSandbox() {
     chrome: chromeMock,
     EventTarget: MockEventTarget,
     KeyboardEvent: MockKeyboardEvent,
+    PointerEvent: MockMouseEvent,
     MouseEvent: MockMouseEvent,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
@@ -343,10 +351,11 @@ function runTests() {
 
   // 1. Verify CSS: canvas pointer-events allowed during active run, blur(4px), 220px shield
   const css = fs.readFileSync(CSS_PATH, 'utf8');
-  assert.match(css, /html\.ss-run-active\s+canvas\s*\{[^}]*pointer-events:\s*auto\s*!important;/s);
+  assert.match(css, /html\.ss-run-active\s+canvas:not\(#ss-3d-freeze-backdrop\)\s*\{[^}]*pointer-events:\s*auto\s*!important;/s);
   assert.match(css, /#ss-casino-curtain\s*\{[^}]*backdrop-filter:\s*blur\(4px\)\s*!important;/s);
+  assert.match(css, /#ss-3d-freeze-backdrop\s*\{[^}]*filter:\s*blur\(3px\)\s+brightness\(0\.82\);/s);
   assert.match(css, /#ss-right-stats-shield\s*\{[^}]*width:\s*220px;[^}]*height:\s*175px;/s);
-  console.log('✓ slot-styles.css canvas single-click, blur(4px) & 220px shield verified');
+  console.log('✓ slot-styles.css canvas single-click, #ss-3d-freeze-backdrop, blur(4px) & 220px shield verified');
 
   // 2. Boot page-hook.js + content-slot.js
   const env = createCombinedSandbox();
@@ -363,13 +372,14 @@ function runTests() {
     gameplayStop() {}
   };
 
-  // Menu recovery sends single PLAY click (0.60, 0.89), NOT Space
+  // Two-phase menu/score recovery sends SaveMe dismiss (0.33, 0.27), PLAY clicks (0.57, 0.825/0.88), and brief 25ms Space unlock
   env.windowObj.PokiSDK.gameLoadingFinished();
   env.dom.canvas.dispatched.length = 0;
-  env.timers.advanceBy(700);
-  const playClick = env.dom.canvas.dispatched.find((e) => e.type === 'click');
-  assert.ok(playClick && playClick.clientX === 1000 * 0.60 && playClick.clientY === 600 * 0.89);
-  assert.equal(env.dom.canvas.dispatched.some((e) => e.type === 'keydown' && e.keyCode === 32), false);
+  env.timers.advanceBy(500);
+  const clicks = env.dom.canvas.dispatched.filter((e) => e.type === 'click');
+  assert.ok(clicks.some((c) => c.clientX === 1000 * 0.57 && c.clientY === 600 * 0.825));
+  assert.ok(clicks.some((c) => c.clientX === 1000 * 0.57 && c.clientY === 600 * 0.88));
+  assert.equal(env.windowObj.__ssBlockUnitySpace, true, '__ssBlockUnitySpace must re-lock to true after 25ms');
 
   // Start run -> motionActive = true -> items visible and growing
   env.dom.document.getElementById('ss-bet-start-btn').click();
@@ -448,17 +458,49 @@ function runTests() {
     env.postedMessages.some((m) => m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowRight')
   );
 
-  // Crash -> 1.2s CRASH card -> restarts via PLAY click
+  // Crash -> 0ms freeze backdrop masks SaveMe -> 1.2s auto-restart enters WAITING_FOR_UNITY_START pipeline
+  const freezeBackdrop = env.dom.document.getElementById('ss-3d-freeze-backdrop');
   env.windowObj.PokiSDK.gameplayStop();
   assert.equal(controller.getState(), 'CRASHED_MASKED');
+  assert.equal(freezeBackdrop.style.display, 'block', 'Freeze backdrop must activate immediately on crash');
+
+  // Simulate Score sheet still visible when auto-restart fires at 1.2s
+  const whiteSheetBuf = new Uint8Array(movingBuf);
+  for (let y = 14; y <= 50; y++) {
+    for (let x = 20; x <= 44; x++) {
+      const idx = (y * 64 + x) * 4;
+      whiteSheetBuf[idx] = 248;
+      whiteSheetBuf[idx + 1] = 248;
+      whiteSheetBuf[idx + 2] = 248;
+    }
+  }
+  env.windowObj.__subwaySlotCheckMotionAndModals(whiteSheetBuf);
+
   env.dom.canvas.dispatched.length = 0;
   env.timers.advanceBy(1200);
   assert.equal(controller.getState(), 'STARTING_RUN');
-  assert.ok(env.dom.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.60));
+  assert.ok(env.dom.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.57 && e.clientY === 600 * 0.825));
+
+  // Even if PokiSDK.gameplayStart fires early, freeze backdrop stays up while Score sheet is still in center
+  env.windowObj.PokiSDK.gameplayStart();
+  assert.equal(freezeBackdrop.style.display, 'block');
+  assert.equal(controller.getState(), 'STARTING_RUN');
+
+  // Once center radar sees open 3D rails without white Score sheet -> UNITY_CENTER_CLEAR reveals run!
+  const clearRunBuf = new Uint8Array(64 * 64 * 4);
+  for (let i = 0; i < clearRunBuf.length; i += 4) {
+    clearRunBuf[i] = 155;
+    clearRunBuf[i + 1] = 120;
+    clearRunBuf[i + 2] = 85;
+    clearRunBuf[i + 3] = 255;
+  }
+  env.windowObj.__subwaySlotCheckMotionAndModals(clearRunBuf);
+  assert.equal(controller.getState(), 'RUNNING_UNMASKED');
+  assert.equal(freezeBackdrop.style.display, 'none');
 
   autoPlayBtn.click();
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ 64x64 Radar Auto-Bot & 1.2s PLAY-click restart verified');
+  console.log('✓ 64x64 Radar Auto-Bot, freeze-backdrop Score shield & two-phase 450ms restart verified');
   console.log('ALL STEP 2 TESTS PASSED (100%)');
 }
 

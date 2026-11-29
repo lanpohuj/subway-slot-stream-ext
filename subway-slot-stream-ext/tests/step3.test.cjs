@@ -151,6 +151,12 @@ function createDomMock() {
           this.parentNode.removeChild(this);
         }
       },
+      getContext(type) {
+        if (type === '2d') {
+          return { drawImage() {} };
+        }
+        return null;
+      },
       click() {
         this.dispatchEvent({ type: 'click', target: this });
       }
@@ -209,6 +215,7 @@ function createDomMock() {
       return elementsById.get(id) || null;
     },
     querySelector(selector) {
+      if (selector === '#ss-3d-freeze-backdrop') return elementsById.get('ss-3d-freeze-backdrop') || null;
       if (selector.includes('canvas')) return canvas;
       return null;
     }
@@ -341,6 +348,7 @@ function bootEnvironment(sharedStorage = {}) {
     chrome: chromeMock,
     EventTarget: MockEventTarget,
     KeyboardEvent: MockKeyboardEvent,
+    PointerEvent: MockMouseEvent,
     MouseEvent: MockMouseEvent,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
@@ -413,6 +421,14 @@ function runTests() {
     assert.equal(match, null, `Prohibited term or symbol found in ${path.basename(filePath)}`);
   }
   console.log('✓ Zero prohibited terms and zero pixel hearts/bombs verified');
+
+  // 1b. Authentic Subway Surfers 3D typography, PLAY-style pickup & oval tie shadow in CSS
+  const cssContent = fs.readFileSync(path.join(EXT_DIR, 'slot-styles.css'), 'utf8');
+  assert.match(cssContent, /family=Lilita\+One&family=Titan\+One/);
+  assert.match(cssContent, /\.ss-track-token-label\s*\{[^}]*Titan One/s);
+  assert.match(cssContent, /\.ss-pickup-play-btn\s*\{[^}]*Titan One/s);
+  assert.match(cssContent, /\.ss-track-shadow\s*\{[^}]*radial-gradient/s);
+  assert.match(cssContent, /#ss-3d-freeze-backdrop\s*\{/);
 
   // 2. Default 1 200.00 € balance, persistence across reload, Alt+R & Alt+B
   const sharedStorage = {};
@@ -494,17 +510,19 @@ function runTests() {
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
   assert.equal(ctrl.getSlotState().balance, Number((balBeforeToken + 100).toFixed(2)));
 
-  // 6. Cashout Mystery Chest sprite
+  // 6. Cashout Mystery Chest sprite with green PLAY-style button & 0ms 3D freeze backdrop on cashout
   const chestItem = ctrl.spawnTrackItem({ kind: 'cashout', lane: 2 });
-  assert.equal(chestItem.labelEl.textContent, 'ЗАБРАТЬ!');
+  assert.equal(chestItem.labelEl.className, 'ss-pickup-play-btn');
+  assert.equal(chestItem.labelEl.textContent, '💰 ЗАБРАТЬ!');
   for (let i = 0; i < 26 && ctrl.getState() === 'RUNNING_UNMASKED'; i++) {
     env.timers.advanceBy(50);
   }
   assert.equal(chestItem.collected, true);
   assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED');
+  assert.equal(env.dom.document.getElementById('ss-3d-freeze-backdrop').style.display, 'block');
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ SYBO 3D SVG sprites, fixed-lane smooth lerp & live pickup balance verified');
+  console.log('✓ SYBO 3D SVG sprites, Titan One typography, fixed-lane smooth lerp & 3D cashout freeze verified');
   console.log('ALL STEP 3 TESTS PASSED (100%)');
 }
 
