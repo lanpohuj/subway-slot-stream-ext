@@ -88,6 +88,8 @@
   let botManeuverTimer = null;
   let botStepCounter = 0;
   let lastPredictiveSteerMs = 0;
+  let latestRadarScan = null;
+  let lastRadarSteerMs = 0;
 
   let balanceFlashTimer = null;
   let balanceCountUpHandle = null;
@@ -255,6 +257,17 @@
       removeElementSafe(item.el);
     }
     activeTrackItems = [];
+    if (trackItemsLayerEl) {
+      if (typeof trackItemsLayerEl.innerHTML === 'string') {
+        trackItemsLayerEl.innerHTML = '';
+      } else {
+        trackItemsLayerEl.textContent = '';
+      }
+      if (Array.isArray(trackItemsLayerEl.children)) {
+        trackItemsLayerEl.children.length = 0;
+      }
+      setDisplaySafe(trackItemsLayerEl, 'none');
+    }
   }
 
   function persistState() {
@@ -760,7 +773,11 @@
       const progress = Math.max(0, (nowMs - item.spawnedAtMs) / TRACK_TRAVEL_MS);
       const laneGeo = LANE_GEOMETRY[item.lane] || LANE_GEOMETRY[1];
       const topPercent = 38 + (77 - 38) * progress;
-      const leftPercent = laneGeo.startLeft + (laneGeo.endLeft - laneGeo.startLeft) * progress;
+      const baseLeft = laneGeo.startLeft + (laneGeo.endLeft - laneGeo.startLeft) * progress;
+      const leftPercent =
+        latestRadarScan && latestRadarScan.coinLane === item.lane && latestRadarScan.coinXPercent > 0
+          ? Number((baseLeft * 0.45 + latestRadarScan.coinXPercent * 0.55).toFixed(2))
+          : baseLeft;
       const scale = 0.28 + (1.12 - 0.28) * progress;
 
       item.prevProgress = item.progress;
@@ -1183,6 +1200,7 @@
     if (!trackItemsLayerEl && !document.getElementById('ss-track-items-layer')) {
       trackItemsLayerEl = document.createElement('div');
       trackItemsLayerEl.id = 'ss-track-items-layer';
+      setDisplaySafe(trackItemsLayerEl, 'none');
       mountParent.appendChild(trackItemsLayerEl);
     }
 
@@ -1511,6 +1529,7 @@
     currentPipelineState = STATES.RUNNING_UNMASKED;
     setBetArmedAttr(true);
     playerLane = 1;
+    latestRadarScan = null;
     runStartMs = Date.now();
     runBonusMultiplier = 0;
     runLiveCredited = 0;
@@ -1518,6 +1537,7 @@
     nextExitSpawnAtMs = runStartMs + 8000 + Math.floor(Math.random() * 2001);
 
     setMaskState({ masked: false, runActive: true });
+    setDisplaySafe(trackItemsLayerEl, 'block');
     renderAllUI();
     startMultiplierLoop();
     scheduleNextTrackSpawn();
@@ -1721,6 +1741,92 @@
     }
   }
 
+  /**
+   * Handle real Unity coin pickup detected via AudioBufferSourceNode.prototype.start.
+   */
+  function handleRealCoinPickup(nowMs = Date.now()) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+      return false;
+    }
+
+    const matchingIdx = activeTrackItems.findIndex(
+      (item) => !item.resolved && item.kind === 'multiplier' && item.lane === playerLane && item.progress >= 0.4
+    );
+
+    if (matchingIdx !== -1) {
+      const matched = activeTrackItems[matchingIdx];
+      matched.resolved = true;
+      matched.collected = true;
+      removeElementSafe(matched.el);
+      activeTrackItems.splice(matchingIdx, 1);
+      onMultiplierPickedUp(matched, nowMs);
+      renderWalletAndLiveMetrics();
+      renderBottomDeck();
+      return true;
+    }
+
+    const rolled = rollMultiplierSpec();
+    onMultiplierPickedUp({ value: rolled.value }, nowMs);
+    renderWalletAndLiveMetrics();
+    renderBottomDeck();
+    return true;
+  }
+
+  /**
+   * 48x48 Radar Auto-Bot Reaction:
+   * Immediately escapes oncoming trains/barriers onto open/gold-coin lanes,
+   * jumps over low barriers, or rolls under high signs.
+   */
+  function handleRadarForBot(scan, nowMs = Date.now()) {
+    latestRadarScan = scan;
+    if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED || !scan) {
+      return false;
+    }
+    if (nowMs - lastRadarSteerMs < 160) {
+      return false;
+    }
+
+    if (scan.obstacles && scan.obstacles[playerLane]) {
+      const candidates = [0, 1, 2]
+        .filter((l) => l !== playerLane && scan.lanesOpen && scan.lanesOpen[l])
+        .sort((a, b) => {
+          const coinA = scan.coinLane === a ? -10 : 0;
+          const coinB = scan.coinLane === b ? -10 : 0;
+          return coinA + Math.abs(a - playerLane) - (coinB + Math.abs(b - playerLane));
+        });
+
+      if (candidates.length > 0) {
+        const targetLane = candidates[0];
+        const cmd = targetLane < playerLane ? BOT_KEY_MAP.left : BOT_KEY_MAP.right;
+        lastRadarSteerMs = nowMs;
+        switchLane(cmd.laneDelta);
+        postToMain('TRIGGER_UNITY_KEY', { key: cmd.key, code: cmd.code, keyCode: cmd.keyCode });
+        return true;
+      }
+
+      const dodgeCmd = scan.centerObstacleType === 'low' ? BOT_KEY_MAP.up : BOT_KEY_MAP.down;
+      lastRadarSteerMs = nowMs;
+      postToMain('TRIGGER_UNITY_KEY', { key: dodgeCmd.key, code: dodgeCmd.code, keyCode: dodgeCmd.keyCode });
+      return true;
+    }
+
+    if (
+      typeof scan.coinLane === 'number' &&
+      scan.coinLane >= 0 &&
+      scan.coinLane !== playerLane &&
+      scan.lanesOpen &&
+      scan.lanesOpen[scan.coinLane]
+    ) {
+      const cmd = scan.coinLane < playerLane ? BOT_KEY_MAP.left : BOT_KEY_MAP.right;
+      lastRadarSteerMs = nowMs;
+      switchLane(cmd.laneDelta);
+      postToMain('TRIGGER_UNITY_KEY', { key: cmd.key, code: cmd.code, keyCode: cmd.keyCode });
+      return true;
+    }
+
+    return false;
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source && event.source !== window) {
       return;
@@ -1731,6 +1837,16 @@
     }
 
     const { type, ts } = data;
+
+    if (type === 'REAL_INGAME_COIN_PICKUP') {
+      handleRealCoinPickup(ts || Date.now());
+      return;
+    }
+
+    if (type === 'RADAR_SCAN') {
+      handleRadarForBot(data, Date.now());
+      return;
+    }
 
     if (type === 'GAME_LOADED') {
       if (currentPipelineState === STATES.IDLE_MASKED) {
@@ -1840,6 +1956,7 @@
     getCurrentMultiplier: () => currentMultiplier,
     getTotalRunWin: () => computeTotalRunWin(Date.now()),
     getActiveTrackItems: () => [...activeTrackItems],
+    getLatestRadarScan: () => latestRadarScan,
     spawnTrackItem,
     onMultiplierPickedUp,
     triggerInGameCashout,

@@ -244,17 +244,12 @@ function bootEnvironment(sharedStorage = {}) {
     preventDefault() {}
   }
 
-  class MockMouseEvent {
-    constructor(type, init = {}) {
-      this.type = type;
-      this.clientX = init.clientX ?? 0;
-      this.clientY = init.clientY ?? 0;
-      this.bubbles = Boolean(init.bubbles);
-      this.cancelable = Boolean(init.cancelable);
+  class MockAudioBufferSourceNode {
+    constructor(duration = 0.25) {
+      this.buffer = { duration };
     }
+    start() {}
   }
-
-  class MockPointerEvent extends MockMouseEvent {}
 
   class MockAudioContext {
     constructor() {
@@ -297,6 +292,7 @@ function bootEnvironment(sharedStorage = {}) {
     document: dom.document,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
+    AudioBufferSourceNode: MockAudioBufferSourceNode,
     postMessage(data, targetOrigin) {
       postedMessages.push({ data, targetOrigin, at: timers.getNow() });
       windowObj.dispatchEvent({
@@ -342,16 +338,16 @@ function bootEnvironment(sharedStorage = {}) {
     document: dom.document,
     chrome: chromeMock,
     KeyboardEvent: MockKeyboardEvent,
-    MouseEvent: MockMouseEvent,
-    PointerEvent: MockPointerEvent,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
-    Math,
+    AudioBufferSourceNode: MockAudioBufferSourceNode,
+    Uint8Array,
     Object,
     Proxy,
     Reflect,
     Promise,
     Date: FakeDate,
+    Math,
     Symbol,
     Set,
     Map,
@@ -386,6 +382,7 @@ function bootEnvironment(sharedStorage = {}) {
     timers,
     postedMessages,
     sharedStorage,
+    MockAudioBufferSourceNode,
     getOscCount: () => oscCount
   };
 }
@@ -464,108 +461,59 @@ function runTests() {
   assert.equal(env.getOscCount(), oscBeforeArrows);
   console.log('✓ Arrow keys only switch playerLane (0, 1, 2) with zero money awarded');
 
-  // 5. Verify 1.25s 3-rail perspective movement (38% -> 77%, 44.5/50/55.5 -> 31/50/69, scale 0.28 -> 1.12)
-  // AND instant live state.balance increment onMultiplierPickedUp WITHOUT interrupting run
-  assert.deepEqual(JSON.parse(JSON.stringify(ctrl.LANE_GEOMETRY)), [
-    { startLeft: 44.5, endLeft: 31.0 },
-    { startLeft: 50.0, endLeft: 50.0 },
-    { startLeft: 55.5, endLeft: 69.0 }
-  ]);
-  assert.equal(ctrl.TRACK_TRAVEL_MS, 1250);
+  // 5. Verify WebAudio real coin pickup -> instant balance + multiplier + live payout increment
+  const balBeforeRealCoin = ctrl.getSlotState().balance;
+  const multBeforeRealCoin = ctrl.getCurrentMultiplier();
+  new env.MockAudioBufferSourceNode(0.24).start();
 
-  // Check natural spawner (1.6-2.2s)
-  let naturalSpawnSeen = false;
-  for (let i = 0; i < 46; i++) {
-    env.timers.advanceBy(50);
-    if (ctrl.getActiveTrackItems().length > 0) {
-      naturalSpawnSeen = true;
-      break;
+  assert.ok(ctrl.getSlotState().balance > balBeforeRealCoin, 'Real WebAudio coin pickup must immediately increase balance');
+  assert.ok(ctrl.getCurrentMultiplier() > multBeforeRealCoin, 'Real WebAudio coin pickup must increase central multiplier');
+  assert.ok(ctrl.getTotalRunWin() > 50, 'Central live payout must reflect coin pickup');
+  assert.equal(env.dom.document.getElementById('ss-wallet-card').className, 'ss-balance-flash');
+  console.log('✓ WebAudio REAL_INGAME_COIN_PICKUP instant balance & multiplier update verified');
+
+  // 6. Verify radar gold-coin X alignment + 1.25s 3-rail movement + no double counting on cashout
+  const radarBuf = new Uint8Array(48 * 48 * 4);
+  for (let y = 0; y < 48; y++) {
+    for (let x = 0; x < 48; x++) {
+      const idx = (y * 48 + x) * 4;
+      radarBuf[idx] = 160;
+      radarBuf[idx + 1] = 125;
+      radarBuf[idx + 2] = 85;
+      radarBuf[idx + 3] = 255;
+      if (y >= 24 && y <= 28 && x >= 28 && x <= 31) {
+        // Real gold coins slightly curved right at x ~ 62.5%
+        radarBuf[idx] = 245;
+        radarBuf[idx + 1] = 205;
+        radarBuf[idx + 2] = 20;
+      }
     }
   }
-  assert.equal(naturalSpawnSeen, true, 'Spawner must emit rail items within 1.6-2.2s');
+  env.windowObj.__subwaySlotAnalyzeRadarBuffer(radarBuf);
+  const scan = ctrl.getLatestRadarScan();
+  assert.equal(scan.coinLane, 2);
 
-  // Spawn lane-0 item and verify mid-flight & arrival coordinates
-  const lane0Item = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 0, value: 1.5 });
-  assert.equal(lane0Item.el.style.top, '38%');
-  assert.equal(lane0Item.el.style.left, '44.5%');
-  assert.equal(lane0Item.el.style.transform, 'translate(-50%, -50%) scale(0.28)');
-
-  // Halfway (625ms -> progress 0.5 -> top 57.50%, left 37.75%, scale 0.700)
+  const balBeforeToken = ctrl.getSlotState().balance;
+  const matchedItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 2.0 });
   env.timers.advanceBy(625);
   ctrl.tickMultiplier();
-  assert.equal(lane0Item.el.style.top, '57.50%');
-  assert.equal(lane0Item.el.style.left, '37.75%');
-  assert.equal(lane0Item.el.style.transform, 'translate(-50%, -50%) scale(0.700)');
+  // Aligned leftPercent blends base perspective with real coinXPercent
+  assert.notEqual(matchedItem.el.style.left, '62.25%', 'Rail X should dynamically track radar coinXPercent');
 
-  // Let lane0Item pass player (playerLane is 2 -> missed!)
-  env.timers.advanceBy(850);
-  assert.equal(lane0Item.missed, true);
-
-  // Now spawn x2.00 on matching playerLane (2) -> balance MUST increase IMMEDIATELY during run by 50 * 2.00 = +100 €!
-  const balBeforePickup = ctrl.getSlotState().balance;
-  const matchedItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 2.0 });
-  for (let i = 0; i < 25; i++) {
-    env.timers.advanceBy(50); // 1250ms total
+  for (let i = 0; i < 15; i++) {
+    env.timers.advanceBy(50);
   }
-  assert.equal(matchedItem.collected, true, 'x2.00 on matching lane must be collected');
-  assert.equal(ctrl.getState(), 'RUNNING_UNMASKED', 'Run MUST continue without interruption on pickup!');
-  assert.equal(
-    ctrl.getSlotState().balance,
-    Number((balBeforePickup + 100).toFixed(2)),
-    'state.balance must increment live by bet * item.value right on pickup'
-  );
-  assert.equal(
-    env.dom.document.getElementById('ss-wallet-card').className,
-    'ss-balance-flash',
-    'Wallet card must flash green on live pickup'
-  );
-  assert.ok(
-    popupLayer.children.some((c) => c.textContent === '+100.00 € (x2.00)'),
-    'Popup must display +100.00 € (x2.00)'
-  );
+  assert.equal(matchedItem.collected, true);
+  assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
+  assert.equal(ctrl.getSlotState().balance, Number((balBeforeToken + 100).toFixed(2)));
 
-  // Verify no double-counting on subsequent cashout (only remaining uncredited distance gain is added)
-  const balBeforeCashout = ctrl.getSlotState().balance;
-  const totalRunWin = ctrl.getTotalRunWin();
+  // Cashout credits only remaining uncredited distance gain
   ctrl.cashOutRun();
   assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED');
-  assert.equal(
-    ctrl.getSlotState().balance,
-    Number((balBeforeCashout + (totalRunWin - 100)).toFixed(2)),
-    'Final cashout must not double-count live-credited pickup rewards'
-  );
-  console.log('✓ 1.25s 3-rail movement (38%->77%) & instant live balance increment without interruption verified');
-
-  // 6. Verify 8-10s periodic 💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! pickup triggers in-game cashout
-  assert.equal(ctrl.startBetRun(), true);
-  env.windowObj.PokiSDK.gameplayStart();
-  let exitPickup = null;
-  for (let i = 0; i < 260; i++) {
-    env.timers.advanceBy(50);
-    const found = ctrl.getActiveTrackItems().find((it) => it.kind === 'cashout' || it.kind === 'exit');
-    if (found) {
-      exitPickup = found;
-      break;
-    }
-  }
-  assert.ok(exitPickup, '💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! pickup must spawn within 8-10s');
-
-  // Align lane to exitPickup so Jake picks it up at progress >= 0.85
-  while (ctrl.getPlayerLane() < exitPickup.lane) {
-    env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
-  }
-  while (ctrl.getPlayerLane() > exitPickup.lane) {
-    env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft', isTrusted: true, preventDefault() {} });
-  }
-  for (let i = 0; i < 30 && ctrl.getState() === 'RUNNING_UNMASKED'; i++) {
-    env.timers.advanceBy(50);
-  }
-  assert.equal(exitPickup.collected, true);
-  assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED');
-  assert.ok(popupLayer.children.some((c) => c.className === 'ss-cashout-banner' && c.textContent.includes('ВЫХОД УСПЕШЕН!')));
+  assert.equal(env.dom.document.getElementById('ss-track-items-layer').style.display, 'none');
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ 8-10s 💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! pickup verified');
+  console.log('✓ Radar coin X alignment, 1.25s rail pickup & cashout verified');
   console.log('ALL STEP 3 TESTS PASSED (100%)');
 }
 

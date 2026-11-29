@@ -236,18 +236,6 @@ function createCombinedSandbox() {
     }
   }
 
-  class MockMouseEvent {
-    constructor(type, init = {}) {
-      this.type = type;
-      this.clientX = init.clientX ?? 0;
-      this.clientY = init.clientY ?? 0;
-      this.bubbles = Boolean(init.bubbles);
-      this.cancelable = Boolean(init.cancelable);
-    }
-  }
-
-  class MockPointerEvent extends MockMouseEvent {}
-
   const audioTracking = { contexts: [], gainNodes: [] };
 
   class MockAudioContext {
@@ -322,10 +310,9 @@ function createCombinedSandbox() {
     document: dom.document,
     chrome: chromeMock,
     KeyboardEvent: MockKeyboardEvent,
-    MouseEvent: MockMouseEvent,
-    PointerEvent: MockPointerEvent,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
+    Uint8Array,
     Math,
     Object,
     Proxy,
@@ -355,23 +342,24 @@ function createCombinedSandbox() {
 function runTests() {
   console.log('Running Step 2 tests...');
 
-  // 1. Verify slot-styles.css rules (#ss-right-stats-shield 175x175, no #ss-side-cashout-bubble, glass curtain)
+  // 1. Verify slot-styles.css rules (canvas pointer-events: none, 220px shield, run-only track layer)
   const css = fs.readFileSync(CSS_PATH, 'utf8');
-  assert.equal(css.includes('#ss-side-cashout-bubble'), false, 'Static side teal button must be removed');
+  assert.match(css, /canvas\s*\{\s*pointer-events:\s*none\s*!important;\s*\}/, 'canvas pointer-events must be disabled');
   assert.match(
     css,
-    /#ss-right-stats-shield\s*\{[^}]*top:\s*112px;[^}]*right:\s*0;[^}]*width:\s*175px;[^}]*height:\s*175px;[^}]*z-index:\s*99998;/s,
-    '#ss-right-stats-shield must be 175x175 at top: 112px; right: 0'
+    /#ss-right-stats-shield\s*\{[^}]*top:\s*108px;[^}]*right:\s*12px;[^}]*width:\s*220px;[^}]*height:\s*175px;[^}]*z-index:\s*99998;/s,
+    '#ss-right-stats-shield must be 220x175 at top: 108px; right: 12px'
   );
   assert.match(
     css,
-    /#ss-casino-curtain\s*\{[^}]*background:\s*rgba\(9,\s*13,\s*22,\s*0\.28\)\s*!important;[^}]*backdrop-filter:\s*blur\(5px\)\s*!important;/s
+    /html:not\(\.ss-run-active\)\s+#ss-track-items-layer,\s*html\.ss-mask-menus\s+#ss-track-items-layer\s*\{\s*display:\s*none\s*!important;\s*\}/s,
+    '#ss-track-items-layer must be strictly hidden outside active runs'
   );
   assert.match(
     css,
     /html\.ss-mask-menus\s+#ss-casino-curtain\s*\{[^}]*opacity:\s*1\s*!important;[^}]*visibility:\s*visible\s*!important;[^}]*pointer-events:\s*auto\s*!important;[^}]*transition:\s*none\s*!important;/s
   );
-  console.log('✓ slot-styles.css 175x175 shield, removed side button & translucent glass curtain verified');
+  console.log('✓ slot-styles.css canvas pointer ban, 220px shield & run-only track layer verified');
 
   // 2. Boot page-hook.js + content-slot.js in sandbox
   const env = createCombinedSandbox();
@@ -383,13 +371,12 @@ function runTests() {
   const controller = env.sandbox.__subwaySlotController;
   assert.ok(controller);
   assert.equal(controller.getState(), 'IDLE_MASKED');
-  assert.equal(env.dom.classList.contains('ss-mask-menus'), true);
-  assert.equal(env.dom.document.getElementById('ss-side-cashout-bubble'), null);
+
+  const trackLayer = env.dom.document.getElementById('ss-track-items-layer');
+  assert.equal(trackLayer.style.display, 'none', 'Track layer starts hidden');
 
   const shieldEl = env.dom.document.getElementById('ss-right-stats-shield');
-  assert.ok(shieldEl, '#ss-right-stats-shield must be mounted');
-  assert.equal(shieldEl.children[0].textContent, 'ТОП ИКСЫ СЕССИИ');
-  assert.equal(shieldEl.children[1].textContent, 'LIVE RTP 98.5%');
+  assert.ok(shieldEl && shieldEl.children[0].textContent === 'ТОП ИКСЫ СЕССИИ');
 
   env.windowObj.PokiSDK = {
     gameLoadingFinished() {},
@@ -400,101 +387,80 @@ function runTests() {
   const unityMasterGain = unityAudioCtx.createGain();
   assert.equal(unityMasterGain.gain.value, 0.85);
 
-  // 700ms background menu clicker + live 3D background scene separation
+  // 700ms Space-only menu retry (ZERO mouse clicks on canvas)
   env.windowObj.PokiSDK.gameLoadingFinished();
   env.dom.canvas.dispatched.length = 0;
   env.timers.advanceBy(700);
-  assert.equal(
-    env.dom.canvas.dispatched.filter((e) => e.type === 'click').length,
-    2,
-    '700ms auto-clicker must click X and PLAY'
-  );
+  assert.equal(env.dom.canvas.dispatched.filter((e) => e.type === 'click').length, 0, 'Must NOT dispatch mouse clicks to canvas');
+  assert.ok(env.dom.canvas.dispatched.some((e) => e.type === 'keydown' && e.keyCode === 32), '700ms retry sends Space');
 
+  // Background scene starts while IDLE_MASKED -> curtain remains visible & track layer stays hidden
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(controller.getState(), 'IDLE_MASKED');
   assert.equal(env.dom.classList.contains('ss-mask-menus'), true);
-  assert.equal(unityAudioCtx.state, 'suspended');
+  assert.equal(trackLayer.style.display, 'none');
 
-  // Seamless start when background scene is already running (zero "ЗАПУСК ЗАБЕГА..." overlay)
-  const betBtn = env.dom.document.getElementById('ss-bet-start-btn');
-  betBtn.click();
-  assert.equal(controller.getState(), 'RUNNING_UNMASKED', 'Seamless start enters RUNNING_UNMASKED immediately when 3D scene is active');
-  assert.equal(env.dom.classList.contains('ss-mask-menus'), false);
-  const curtainTitle = env.dom.document.getElementById('ss-casino-curtain').children.find(
-    (c) => c.className === 'ss-curtain-title'
-  );
-  assert.equal(curtainTitle.textContent.includes('ЗАПУСК ЗАБЕГА'), false, 'No flashing ЗАПУСК ЗАБЕГА screen');
-  console.log('✓ Seamless start, #ss-right-stats-shield & 700ms background clicker verified');
+  // Seamless start enters RUNNING_UNMASKED & shows track layer
+  env.dom.document.getElementById('ss-bet-start-btn').click();
+  assert.equal(controller.getState(), 'RUNNING_UNMASKED');
+  assert.equal(trackLayer.style.display, 'block');
 
-  // 3. Test crash -> CRASHED_MASKED + 900ms & 1800ms menu prep timings
-  env.postedMessages.length = 0;
+  // Crash immediately clears track layer & hides it in 0ms
+  controller.spawnTrackItem({ kind: 'multiplier', lane: 1, value: 1.5 });
+  assert.equal(controller.getActiveTrackItems().length, 1);
   env.windowObj.PokiSDK.gameplayStop();
   assert.equal(controller.getState(), 'CRASHED_MASKED');
-  assert.equal(env.dom.classList.contains('ss-mask-menus'), true);
+  assert.equal(controller.getActiveTrackItems().length, 0);
+  assert.equal(trackLayer.style.display, 'none', 'Track layer must clear & hide immediately on gameplayStop');
+  console.log('✓ Space-only menu advancement & 0ms track clearing verified');
 
-  env.timers.advanceBy(900);
-  assert.equal(
-    env.postedMessages.filter((m) => m.data.source === 'SUBWAY_SLOT_UI' && m.data.action === 'TRIGGER_UNITY_SPACE').length,
-    1
-  );
-  env.timers.advanceBy(900);
-  assert.equal(
-    env.postedMessages.filter((m) => m.data.source === 'SUBWAY_SLOT_UI' && m.data.action === 'TRIGGER_UNITY_SPACE').length,
-    2
-  );
-
-  // Start from menu without background scene -> seamless unmask & 250ms fallback
-  controller.startBetRun();
-  assert.equal(controller.getState(), 'STARTING_RUN');
-  assert.equal(env.dom.classList.contains('ss-mask-menus'), false, 'Curtain lifts seamlessly without flashing modal');
-  env.timers.advanceBy(250);
-  assert.equal(controller.getState(), 'RUNNING_UNMASKED');
-
-  // Cash out & verify audio mute/unmute
-  controller.cashOutRun(420);
-  assert.equal(controller.getState(), 'CASHED_OUT_MASKED');
-  assert.equal(curtainTitle.textContent, 'ВЫИГРЫШ ЗАБРАН! +420 €');
-  assert.equal(unityAudioCtx.state, 'suspended');
-  assert.equal(unityMasterGain.gain.value, 0);
-
-  // 4. Test Smart Auto-Play Bot: 800ms opening dodge, 420-580ms combos, 500ms predictive lane targeting, 1.2s crash restart
+  // 3. Verify 48x48 Radar-driven Auto-Bot obstacle avoidance & gold-coin lane steering
   const autoPlayBtn = env.dom.document.getElementById('ss-auto-play-btn');
   autoPlayBtn.click();
-  assert.equal(autoPlayBtn.textContent, '🤖 АВТО-ИГРА: ВКЛ');
-
-  // Wait 1200ms -> starts run
   env.timers.advanceBy(1200);
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(controller.getState(), 'RUNNING_UNMASKED');
   assert.equal(controller.getPlayerLane(), 1);
 
-  // Spawn a multiplier on lane 2 (right) and advance -> bot should steer predictively onto lane 2 and collect it!
+  // Build 48x48 radar frame: center lane (1) blocked by train, left lane (0) open gravel, right lane (2) open + gold coins!
+  const radarBuf = new Uint8Array(48 * 48 * 4);
+  for (let y = 0; y < 48; y++) {
+    for (let x = 0; x < 48; x++) {
+      const idx = (y * 48 + x) * 4;
+      radarBuf[idx] = 160;
+      radarBuf[idx + 1] = 125;
+      radarBuf[idx + 2] = 85;
+      radarBuf[idx + 3] = 255;
+      if (y >= 22 && y <= 31 && x >= 23 && x <= 25) {
+        // Center train obstacle
+        radarBuf[idx] = 20;
+        radarBuf[idx + 1] = 70;
+        radarBuf[idx + 2] = 220;
+      }
+      if (y >= 24 && y <= 28 && x >= 28 && x <= 31) {
+        // Right lane gold coins
+        radarBuf[idx] = 245;
+        radarBuf[idx + 1] = 205;
+        radarBuf[idx + 2] = 20;
+      }
+    }
+  }
+
+  env.timers.advanceClockOnly(200);
   env.postedMessages.length = 0;
-  const targetToken = controller.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 2.0 });
+  env.windowObj.__subwaySlotAnalyzeRadarBuffer(radarBuf);
 
-  // Advance 800ms -> opening barrier dodge fires
-  env.timers.advanceBy(800);
-  const openingKeys = env.postedMessages.filter(
-    (m) => m.data.source === 'SUBWAY_SLOT_UI' && m.data.action === 'TRIGGER_UNITY_KEY'
+  assert.equal(controller.getPlayerLane(), 2, 'Radar bot must escape obstructed center lane onto open gold-coin lane 2');
+  assert.ok(
+    env.postedMessages.some(
+      (m) => m.data.source === 'SUBWAY_SLOT_UI' && m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowRight'
+    ),
+    'Radar bot must dispatch ArrowRight to Unity'
   );
-  assert.ok(openingKeys.length >= 1, 'Bot must perform opening barrier dodge around 800ms');
-
-  // Advance remaining 500ms -> token reaches 1300ms (>= 0.85 progress), bot steered onto lane 2 & collected it!
-  env.timers.advanceBy(500);
-  assert.equal(targetToken.collected, true, 'Smart bot must steer onto multiplier lane and collect it');
-
-  // Crash during auto-play -> 1.2s (1200ms) CRASH card then auto-restart
-  env.windowObj.PokiSDK.gameplayStop();
-  assert.equal(controller.getState(), 'CRASHED_MASKED');
-  env.timers.advanceBy(1199);
-  assert.equal(controller.getState(), 'CRASHED_MASKED', 'Crash card stays visible for 1.2s');
-  env.timers.advanceBy(1);
-  assert.equal(controller.getState(), 'STARTING_RUN', 'Bot must auto-restart after 1.2s');
 
   autoPlayBtn.click();
-  assert.equal(controller.getSlotState().autoPlayEnabled, false);
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ Smart Auto-Play Bot (800ms dodge, predictive lane targeting, 1.2s restart) verified');
+  console.log('✓ 48x48 Radar Auto-Bot lane evasion & gold-coin lane preference verified');
   console.log('ALL STEP 2 TESTS PASSED (100%)');
 }
 

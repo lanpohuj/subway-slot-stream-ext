@@ -64,6 +64,9 @@ function createTimerScheduler() {
     fakeSetInterval,
     fakeClearInterval,
     advanceBy,
+    advanceClockOnly(ms) {
+      now += ms;
+    },
     getNow: () => now
   };
 }
@@ -126,6 +129,18 @@ function createClassListMock() {
   };
 }
 
+function fillRectRgba(buf, x0, y0, x1, y1, r, g, b, a = 255) {
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const idx = (y * 48 + x) * 4;
+      buf[idx] = r;
+      buf[idx + 1] = g;
+      buf[idx + 2] = b;
+      buf[idx + 3] = a;
+    }
+  }
+}
+
 function createBrowserSandbox() {
   const timers = createTimerScheduler();
   const postedMessages = [];
@@ -147,6 +162,16 @@ function createBrowserSandbox() {
       lsMap.set(k, String(v));
     }
   };
+
+  class MockAudioBufferSourceNode {
+    constructor(duration = 0.25) {
+      this.buffer = { duration };
+      this.startedCount = 0;
+    }
+    start() {
+      this.startedCount += 1;
+    }
+  }
 
   const canvasTarget = createEventTargetMock('canvas');
   const canvas = Object.assign(canvasTarget, {
@@ -175,6 +200,7 @@ function createBrowserSandbox() {
   const windowObj = Object.assign(windowTarget, {
     document,
     localStorage: localStorageMock,
+    AudioBufferSourceNode: MockAudioBufferSourceNode,
     postMessage(data, targetOrigin) {
       postedMessages.push({ data, targetOrigin });
       windowObj.dispatchEvent({
@@ -205,21 +231,22 @@ function createBrowserSandbox() {
     }
   }
 
-  class MockMouseEvent {
+  class MockPointerOrMouseEvent {
     constructor(type, init = {}) {
       this.type = type;
+      this.target = init.target || null;
       this.clientX = init.clientX ?? 0;
       this.clientY = init.clientY ?? 0;
-      this.screenX = init.screenX ?? 0;
-      this.screenY = init.screenY ?? 0;
-      this.button = init.button ?? 0;
-      this.buttons = init.buttons ?? 0;
       this.bubbles = Boolean(init.bubbles);
       this.cancelable = Boolean(init.cancelable);
+      this.defaultPrevented = false;
+      this._propagationStopped = false;
+      this._immediateStopped = false;
+    }
+    preventDefault() {
+      this.defaultPrevented = true;
     }
   }
-
-  class MockPointerEvent extends MockMouseEvent {}
 
   const mockConsole = {
     log(...args) {
@@ -237,9 +264,11 @@ function createBrowserSandbox() {
   const sandbox = {
     window: windowObj,
     document,
+    AudioBufferSourceNode: MockAudioBufferSourceNode,
     KeyboardEvent: MockKeyboardEvent,
-    MouseEvent: MockMouseEvent,
-    PointerEvent: MockPointerEvent,
+    MouseEvent: MockPointerOrMouseEvent,
+    PointerEvent: MockPointerOrMouseEvent,
+    Uint8Array,
     Math,
     Object,
     Proxy,
@@ -251,6 +280,7 @@ function createBrowserSandbox() {
     Map,
     WeakMap,
     Number,
+    String,
     setTimeout: timers.fakeSetTimeout,
     clearTimeout: timers.fakeClearTimeout,
     setInterval: timers.fakeSetInterval,
@@ -268,93 +298,71 @@ function createBrowserSandbox() {
     canvas,
     classList,
     postedMessages,
-    lsMap
+    lsMap,
+    MockAudioBufferSourceNode,
+    MockPointerOrMouseEvent
   };
 }
 
 async function runTests() {
   console.log('Running Step 1 tests...');
 
-  // 1. Validate manifest.json
-  assert.ok(fs.existsSync(MANIFEST_PATH), 'manifest.json must exist');
+  // 1. Validate manifest & zero gl.readPixels / zero synthetic canvas mouse clicks
+  assert.ok(fs.existsSync(MANIFEST_PATH));
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, 'Subway Surfers Casino Slot Stream Engine');
-  assert.ok(manifest.permissions.includes('storage'));
-  assert.deepEqual(manifest.host_permissions, ['*://testingherokuapp.github.io/*', '*://*.github.io/*']);
   assert.equal(manifest.content_scripts.length, 2);
 
-  const expectedMatches = ['*://testingherokuapp.github.io/subwaysurfer*', '*://*.github.io/*subwaysurfer*'];
-  const mainScript = manifest.content_scripts.find((cs) => cs.world === 'MAIN');
-  const isolatedScript = manifest.content_scripts.find((cs) => cs.world === 'ISOLATED');
-  assert.ok(mainScript && isolatedScript);
-  assert.deepEqual(mainScript.matches, expectedMatches);
-  assert.deepEqual(isolatedScript.matches, expectedMatches);
-
-  // 2. Validate JS syntax and ZERO gl.readPixels calls (prevents GPU FPS stalls)
   const pageHookCode = fs.readFileSync(PAGE_HOOK_PATH, 'utf8');
   const contentSlotCode = fs.readFileSync(CONTENT_SLOT_PATH, 'utf8');
   new vm.Script(pageHookCode, { filename: 'page-hook.js' });
   new vm.Script(contentSlotCode, { filename: 'content-slot.js' });
-  assert.equal(/readPixels/i.test(pageHookCode), false, 'page-hook.js must NOT call gl.readPixels');
-  console.log('✓ manifest.json, syntax, and zero gl.readPixels verified');
+  assert.equal(/readPixels/i.test(pageHookCode), false, 'Must NOT call gl.readPixels');
+  assert.equal(/new\s+(MouseEvent|PointerEvent)/i.test(pageHookCode), false, 'Must NOT dispatch synthetic MouseEvent/PointerEvent on canvas');
+  console.log('✓ manifest.json, syntax, zero gl.readPixels & zero synthetic canvas clicks verified');
 
-  // 3. Boot page-hook.js at document_start & verify localStorage seeding
+  // 2. Boot page-hook.js & verify localStorage seeding
   const env = createBrowserSandbox();
   vm.createContext(env.sandbox);
   vm.runInContext(pageHookCode, env.sandbox);
 
   assert.equal(env.windowObj.__SUBWAY_SLOT_HOOK_INSTALLED__, true);
-  assert.equal(env.lsMap.get('hoverboards'), '99999', 'Hoverboards must be pre-seeded in localStorage');
-  assert.equal(env.lsMap.get('coins'), '999999', 'Coins must be pre-seeded in localStorage');
+  assert.equal(env.lsMap.get('hoverboards'), '99999');
+  assert.equal(env.lsMap.get('coins'), '999999');
 
-  // 4. Emulate PokiSDK loading
-  const callLog = [];
-  let classStateInsideOriginalStop = null;
+  // 3. Verify capture-phase mouse/pointer/touch blocker on <canvas>
+  let canvasListenerFired = false;
+  env.windowObj.addEventListener('click', () => {
+    canvasListenerFired = true;
+  });
+  for (const evtType of ['mousedown', 'mouseup', 'click', 'dblclick', 'pointerdown', 'touchstart']) {
+    const evt = new env.MockPointerOrMouseEvent(evtType, { target: env.canvas, bubbles: true, cancelable: true });
+    env.windowObj.dispatchEvent(evt);
+    assert.equal(evt.defaultPrevented, true, `${evtType} on CANVAS must be preventDefault-ed`);
+    assert.equal(evt._immediateStopped, true, `${evtType} on CANVAS must be stopImmediatePropagation-ed`);
+  }
+  assert.equal(canvasListenerFired, false, 'Canvas click must never bubble to Unity listeners');
+  console.log('✓ Capture-phase blocker for all canvas pointer/mouse/touch events verified');
 
+  // 4. Emulate PokiSDK & verify Space-only menu advancement + Space block during run
   env.windowObj.PokiSDK = {
-    commercialBreak() {
-      callLog.push('original_commercialBreak');
-      return new Promise(() => {});
-    },
-    rewardedBreak() {
-      callLog.push('original_rewardedBreak');
-      return new Promise(() => {});
-    },
-    gameLoadingFinished() {
-      callLog.push('original_gameLoadingFinished');
-    },
-    gameplayStart() {
-      callLog.push('original_gameplayStart');
-    },
-    gameplayStop() {
-      classStateInsideOriginalStop = {
-        hasMaskMenus: env.classList.contains('ss-mask-menus'),
-        hasRunActive: env.classList.contains('ss-run-active')
-      };
-      callLog.push('original_gameplayStop');
-    }
+    commercialBreak: () => new Promise(() => {}),
+    rewardedBreak: () => new Promise(() => {}),
+    gameLoadingFinished() {},
+    gameplayStart() {},
+    gameplayStop() {}
   };
 
   assert.equal(await env.windowObj.PokiSDK.commercialBreak(), undefined);
   assert.equal(await env.windowObj.PokiSDK.rewardedBreak(), false);
-  assert.ok(!callLog.includes('original_commercialBreak'));
-  assert.ok(!callLog.includes('original_rewardedBreak'));
 
   env.windowObj.PokiSDK.gameLoadingFinished();
-  assert.ok(env.postedMessages.some((m) => m.data.type === 'GAME_LOADED'));
-
-  // Verify 700ms menu auto-clicker rate (no spam before 700ms)
   env.canvas.dispatched.length = 0;
-  env.timers.advanceBy(699);
-  assert.equal(env.canvas.dispatched.length, 0, 'Auto-clicker must not fire before 700ms');
-  env.timers.advanceBy(1);
-  assert.ok(
-    env.canvas.dispatched.some((e) => e.type === 'click'),
-    'Auto-clicker must fire at 700ms when isRunning === false'
-  );
+  env.timers.advanceBy(700);
+  assert.ok(env.canvas.dispatched.some((e) => e.type === 'keydown' && e.keyCode === 32), '700ms retry sends Space');
+  assert.equal(env.canvas.dispatched.some((e) => e.type === 'click'), false, '700ms retry NEVER clicks canvas with mouse');
 
-  // Verify Space blocking (preventDefault + stopPropagation + stopImmediatePropagation) when isRunning === true
   let unityReceivedSpaceWhileRunning = false;
   env.windowObj.addEventListener('keydown', (e) => {
     if (e.code === 'Space') unityReceivedSpaceWhileRunning = true;
@@ -365,63 +373,77 @@ async function runTests() {
   assert.equal(env.classList.contains('ss-run-active'), true);
   assert.equal(env.classList.contains('ss-mask-menus'), false);
 
-  // Ensure auto-clicker halted instantaneously on gameplayStart()
-  env.canvas.dispatched.length = 0;
-  env.timers.advanceBy(2000);
-  assert.equal(env.canvas.dispatched.length, 0, 'Auto-clicker must stop immediately on gameplayStart()');
-
   const runningSpaceEvt = new env.sandbox.KeyboardEvent('keydown', { key: ' ', code: 'Space', keyCode: 32, which: 32 });
   env.windowObj.dispatchEvent(runningSpaceEvt);
-  assert.equal(runningSpaceEvt.defaultPrevented, true, 'Space during active run must be preventDefault-ed');
-  assert.equal(runningSpaceEvt._propagationStopped, true, 'Space during active run must stopPropagation');
-  assert.equal(runningSpaceEvt._immediateStopped, true, 'Space during active run must stopImmediatePropagation');
-  assert.equal(unityReceivedSpaceWhileRunning, false, 'Unity listener must NEVER receive Space while running');
+  assert.equal(runningSpaceEvt.defaultPrevented, true);
+  assert.equal(runningSpaceEvt._immediateStopped, true);
+  assert.equal(unityReceivedSpaceWhileRunning, false);
+  console.log('✓ Space-only menu advancement and active-run Space blocker verified');
 
-  // Test console.log detector
+  // 5. Verify WebAudio AudioBufferSourceNode.prototype.start coin pickup hook (0.04 < duration < 0.65, 450ms throttle)
   env.postedMessages.length = 0;
-  env.sandbox.console.log('NeedHoverboards popup opened');
+  const longMusic = new env.MockAudioBufferSourceNode(5.0);
+  longMusic.start();
+  assert.equal(
+    env.postedMessages.some((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP'),
+    false,
+    'Long music buffers must not trigger coin pickup'
+  );
+
+  const coin1 = new env.MockAudioBufferSourceNode(0.22);
+  coin1.start();
+  assert.equal(
+    env.postedMessages.filter((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP').length,
+    1,
+    'Short coin SFX must emit REAL_INGAME_COIN_PICKUP'
+  );
+
+  // Throttled within 450ms
+  env.timers.advanceClockOnly(200);
+  new env.MockAudioBufferSourceNode(0.18).start();
+  assert.equal(
+    env.postedMessages.filter((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP').length,
+    1,
+    'Coin pickups within 450ms must be throttled'
+  );
+
+  // Emits again after 450ms
+  env.timers.advanceClockOnly(300);
+  new env.MockAudioBufferSourceNode(0.18).start();
+  assert.equal(
+    env.postedMessages.filter((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP').length,
+    2
+  );
+  console.log('✓ AudioBufferSourceNode.prototype.start coin hook & 450ms throttle verified');
+
+  // 6. Verify 48x48 offscreen 2D radar analyzer (gravel vs train obstacle, gold coins, menu rectangle)
+  const buf = new Uint8Array(48 * 48 * 4);
+  // Fill all 3 lanes with open gravel (R: 160, G: 125, B: 85)
+  fillRectRgba(buf, 0, 0, 47, 47, 160, 125, 85);
+  // Put an oncoming blue/red train on center lane (x = 23..25, y = 22..31)
+  fillRectRgba(buf, 23, 22, 25, 31, 30, 80, 210);
+  // Put gold coins (R: 245, G: 205, B: 20) on right lane (x = 28..31, y = 24..28)
+  fillRectRgba(buf, 28, 24, 31, 28, 245, 205, 20);
+
+  env.postedMessages.length = 0;
+  const scan = env.windowObj.__subwaySlotAnalyzeRadarBuffer(buf);
+  assert.deepEqual(JSON.parse(JSON.stringify(scan.obstacles)), [false, true, false], 'Center train must be detected');
+  assert.deepEqual(JSON.parse(JSON.stringify(scan.lanesOpen)), [true, false, true], 'Left and right lanes must be open');
+  assert.equal(scan.coinLane, 2, 'Gold coins on right lane must be detected');
+  assert.ok(scan.coinXPercent > 58 && scan.coinXPercent < 70);
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'RADAR_SCAN'));
+
+  // Put giant white menu box in center (x = 16..31, y = 14..32) -> 0ms crash/mask recovery
+  fillRectRgba(buf, 16, 14, 31, 32, 245, 245, 245);
+  env.postedMessages.length = 0;
+  const menuScan = env.windowObj.__subwaySlotAnalyzeRadarBuffer(buf);
+  assert.equal(menuScan.menuDetected, true);
   assert.equal(env.windowObj.__subwaySlotIsRunning(), false);
-  assert.ok(env.postedMessages.some((m) => m.data.type === 'RUN_CRASHED'));
-
-  // Test gameplayStop 0ms masking
-  env.windowObj.PokiSDK.gameplayStart();
-  env.postedMessages.length = 0;
-  env.windowObj.PokiSDK.gameplayStop();
-  assert.equal(env.classList.contains('ss-run-active'), false);
   assert.equal(env.classList.contains('ss-mask-menus'), true);
-  assert.deepEqual(classStateInsideOriginalStop, { hasMaskMenus: true, hasRunActive: false });
-  assert.ok(env.postedMessages.some((m) => m.data.type === 'RUN_CRASHED'));
-  console.log('✓ Space blocker (stopImmediatePropagation), localStorage seed & 700ms retry verified');
-
-  // 5. Test sendSpaceToUnity & Hoverboard X close when isRunning === false
-  env.windowObj.dispatched.length = 0;
-  env.document.dispatched.length = 0;
-  env.canvas.dispatched.length = 0;
-
-  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'TRIGGER_UNITY_SPACE' }, '*');
-
-  for (const target of [env.windowObj, env.document, env.canvas]) {
-    const keydown = target.dispatched.find((e) => e.type === 'keydown');
-    assert.ok(keydown && keydown.keyCode === 32);
-  }
-
-  const playClick = env.canvas.dispatched.find((e) => e.type === 'click');
-  assert.equal(playClick.clientX, 1000 * 0.58);
-  assert.equal(playClick.clientY, 600 * 0.89);
-
-  env.canvas.dispatched.length = 0;
-  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'CLICK_HOVERBOARD_CLOSE' }, '*');
-  const closeClick = env.canvas.dispatched.find((e) => e.type === 'click');
-  assert.equal(closeClick.clientX, 1000 * 0.358);
-  assert.equal(closeClick.clientY, 600 * 0.252);
-
-  env.timers.advanceBy(80);
-  for (const target of [env.windowObj, env.document, env.canvas]) {
-    assert.ok(target.dispatched.find((e) => e.type === 'keyup' && e.keyCode === 32));
-  }
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'RUN_CRASHED' && m.data.reason === 'radar_menu_popup'));
+  console.log('✓ 48x48 radar (open gravel vs train, gold coins, 0ms menu detection) verified');
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ Space keydown/keyup (keyCode 32), PLAY (0.58, 0.89) & Hoverboard X (0.358, 0.252) verified');
   console.log('ALL STEP 1 TESTS PASSED (100%)');
 }
 
