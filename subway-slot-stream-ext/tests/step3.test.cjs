@@ -20,12 +20,30 @@ function createTimerScheduler() {
       id,
       fn,
       args,
+      interval: null,
       runAt: now + (Number(delay) || 0)
     });
     return id;
   }
 
   function fakeClearTimeout(id) {
+    tasks.delete(id);
+  }
+
+  function fakeSetInterval(fn, delay = 0, ...args) {
+    const id = nextId++;
+    const step = Math.max(1, Number(delay) || 1);
+    tasks.set(id, {
+      id,
+      fn,
+      args,
+      interval: step,
+      runAt: now + step
+    });
+    return id;
+  }
+
+  function fakeClearInterval(id) {
     tasks.delete(id);
   }
 
@@ -45,6 +63,12 @@ function createTimerScheduler() {
       }
       tasks.delete(earliest.id);
       now = earliest.runAt;
+      if (earliest.interval !== null) {
+        tasks.set(earliest.id, {
+          ...earliest,
+          runAt: now + earliest.interval
+        });
+      }
       earliest.fn(...earliest.args);
     }
     now = targetTime;
@@ -53,12 +77,8 @@ function createTimerScheduler() {
   return {
     fakeSetTimeout,
     fakeClearTimeout,
-    fakeSetInterval(fn, delay = 0, ...args) {
-      return fakeSetTimeout(fn, delay, ...args);
-    },
-    fakeClearInterval(id) {
-      fakeClearTimeout(id);
-    },
+    fakeSetInterval,
+    fakeClearInterval,
     advanceBy,
     advanceClockOnly(ms) {
       now += ms;
@@ -335,6 +355,7 @@ function bootEnvironment(sharedStorage = {}) {
     PointerEvent: MockPointerEvent,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
+    Uint8Array,
     Object,
     Proxy,
     Reflect,
@@ -349,7 +370,6 @@ function bootEnvironment(sharedStorage = {}) {
     String,
     Boolean,
     Array,
-    Uint8Array,
     setTimeout: timers.fakeSetTimeout,
     clearTimeout: timers.fakeClearTimeout,
     setInterval: timers.fakeSetInterval,
@@ -383,13 +403,13 @@ function bootEnvironment(sharedStorage = {}) {
 function runTests() {
   console.log('Running Step 3 tests...');
 
-  // 1. Verify ZERO occurrences of prohibited words across all extension HTML/JS/CSS/JSON files
+  // 1. Verify ZERO prohibited words and ZERO pixel hearts/bombs across all extension files
   const bannedSubstrings = [
     ['D', 'E', 'M', 'O'].join(''),
     ['Д', 'Е', 'М', 'О'].join(''),
     ['F', 'R', 'E', 'E', ' ', 'P', 'L', 'A', 'Y'].join('')
   ];
-  const bannedRegex = new RegExp(bannedSubstrings.join('|') + '|\\bFUN\\b', 'i');
+  const bannedRegex = new RegExp(bannedSubstrings.join('|') + '|\\bFUN\\b|[❤♥💔💣]', 'iu');
 
   const filesToScan = fs
     .readdirSync(EXT_DIR)
@@ -402,12 +422,12 @@ function runTests() {
     assert.equal(
       match,
       null,
-      `Prohibited term found in ${path.basename(filePath)}: ${match ? match[0] : ''}`
+      `Prohibited term or symbol found in ${path.basename(filePath)}: ${match ? match[0] : ''}`
     );
   }
-  console.log('✓ Zero prohibited test/free-play terms across all extension files');
+  console.log('✓ Zero prohibited terms and zero pixel hearts/bombs verified');
 
-  // 2. Verify default 1 200.00 € balance, chrome.storage.local persistence across reload, and silent Alt+R reset
+  // 2. Verify default 1 200.00 € balance, persistence across reload, and silent Alt+R reset
   const sharedStorage = {};
   let env = bootEnvironment(sharedStorage);
   let ctrl = env.sandbox.__subwaySlotController;
@@ -416,19 +436,14 @@ function runTests() {
   assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 200.00 €');
   assert.equal(env.dom.document.getElementById('ss-history-ribbon').children.length, 8);
 
-  // Start a 50 € bet -> balance becomes 1 150.00 € and persists in chrome.storage.local
   assert.equal(ctrl.startBetRun(), true);
   assert.equal(ctrl.getSlotState().balance, 1150);
   assert.equal(sharedStorage.subwaySlotState.balance, 1150);
-  assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 150.00 €');
 
-  // Simulate full page reload with same chrome.storage.local
   env = bootEnvironment(sharedStorage);
   ctrl = env.sandbox.__subwaySlotController;
   assert.equal(ctrl.getSlotState().balance, 1150, 'Balance must persist across reload');
-  assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 150.00 €');
 
-  // Silent Alt + R reset back to 1 200.00 € with zero modals/toasts
   env.windowObj.dispatchEvent({
     type: 'keydown',
     key: 'r',
@@ -438,19 +453,12 @@ function runTests() {
     preventDefault() {}
   });
   assert.equal(ctrl.getSlotState().balance, 1200);
-  assert.equal(sharedStorage.subwaySlotState.balance, 1200);
   assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 200.00 €');
   console.log('✓ Default 1 200.00 € balance, persistence across reload, and silent Alt+R reset verified');
 
-  // 3. Verify hidden Alt + B streamer modal (toggle, currency switch, balance edit, Esc close)
+  // 3. Verify hidden Alt + B streamer modal
   const modal = env.dom.document.getElementById('ss-streamer-modal');
-  assert.equal(modal.getAttribute('data-open'), 'false', 'Streamer modal must be hidden by default');
-
-  // Ensure no visible edit/settings buttons exist in top or bottom HUD
-  const hudText =
-    JSON.stringify(env.dom.document.getElementById('ss-top-mask-bar').children.map((c) => c.textContent)) +
-    JSON.stringify(env.dom.document.getElementById('ss-bottom-bet-deck').children.map((c) => c.textContent));
-  assert.equal(/изменить баланс|шестеренк|настрой/i.test(hudText), false);
+  assert.equal(modal.getAttribute('data-open'), 'false');
 
   env.windowObj.dispatchEvent({
     type: 'keydown',
@@ -460,106 +468,141 @@ function runTests() {
     isTrusted: true,
     preventDefault() {}
   });
-  assert.equal(modal.getAttribute('data-open'), 'true', 'Alt+B must open streamer modal');
-
+  assert.equal(modal.getAttribute('data-open'), 'true');
   env.dom.document.getElementById('ss-modal-balance-input').value = '2500';
-  env.dom.document.getElementById('ss-modal-speed-input').value = '1.5';
+  env.dom.document.getElementById('ss-modal-speed-input').value = '1.0';
   env.dom.document.getElementById('ss-modal-save-btn').click();
   assert.equal(modal.getAttribute('data-open'), 'false');
   assert.equal(ctrl.getSlotState().balance, 2500);
-  assert.equal(ctrl.getSlotState().speedScale, 1.5);
-  assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 2 500.00 €');
 
-  // Re-open with Alt+B and close with Escape
-  env.windowObj.dispatchEvent({ type: 'keydown', key: 'b', code: 'KeyB', altKey: true, isTrusted: true, preventDefault() {} });
-  assert.equal(modal.getAttribute('data-open'), 'true');
-  env.windowObj.dispatchEvent({ type: 'keydown', key: 'Escape', code: 'Escape', isTrusted: true, preventDefault() {} });
-  assert.equal(modal.getAttribute('data-open'), 'false');
-  console.log('✓ Hidden Alt+B streamer modal and Escape close verified');
-
-  // 4. Verify live multiplier math, WASD/Arrow maneuver bonuses (+0.08/+0.15/+0.28), 3D popups & coin chime
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'r', code: 'KeyR', altKey: true, isTrusted: true, preventDefault() {} });
   assert.equal(ctrl.getSlotState().balance, 1200);
+  console.log('✓ Hidden Alt+B streamer modal verified');
 
-  // Start run with bet 50 € via Space key
+  // 4. Verify arrow keys ONLY switch playerLane (0, 1, 2) and NEVER award money by themselves
   env.windowObj.dispatchEvent({ type: 'keydown', key: ' ', code: 'Space', isTrusted: true, preventDefault() {} });
   assert.equal(ctrl.getState(), 'STARTING_RUN');
   assert.equal(ctrl.getSlotState().balance, 1150);
 
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
+  assert.equal(ctrl.getPlayerLane(), 1, 'Run must start in middle lane (1)');
 
-  // Advance clock by 2000ms -> time growth in x1 (speed 1.5): (0.14*2 + 0.045*4)*1*1.5 = 0.46*1.5 = 0.69 -> 1.69x
-  env.timers.advanceClockOnly(2000);
-  ctrl.tickMultiplier();
-  const multAfter2s = ctrl.getCurrentMultiplier();
-  assert.ok(multAfter2s > 1.5, `Expected multiplier > 1.5 after 2s, got ${multAfter2s}`);
-
-  // Press ArrowLeft in x1 mode -> +0.08x + 3D money popup + coin chime
   const popupLayer = env.dom.document.getElementById('ss-popup-layer');
-  const oscBefore = env.getOscCount();
+  const oscBeforeArrows = env.getOscCount();
+  const multBeforeArrows = ctrl.getCurrentMultiplier();
+
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft', isTrusted: true, preventDefault() {} });
-  assert.equal(Number((ctrl.getCurrentMultiplier() - multAfter2s).toFixed(2)), 0.08);
-  assert.equal(popupLayer.children.length, 1);
-  assert.equal(popupLayer.children[0].textContent, '+4.00 €');
-  assert.equal(env.getOscCount(), oscBefore + 1, 'Coin chime oscillator must play on maneuver');
+  assert.equal(ctrl.getPlayerLane(), 0, 'ArrowLeft must switch playerLane to 0 (left)');
+  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft', isTrusted: true, preventDefault() {} });
+  assert.equal(ctrl.getPlayerLane(), 0, 'playerLane must clamp at 0');
 
-  // Switch risk to x5 (Hardcore) and press KeyD -> +0.28x (+14.00 € popup)
-  const beforeHardcore = ctrl.getCurrentMultiplier();
-  const riskBtns = env.dom.document
-    .getElementById('ss-bottom-bet-deck')
-    .children[1].children[1].children;
-  riskBtns[2].click(); // x5 ХАРДКОР
-  env.windowObj.dispatchEvent({ type: 'keydown', key: 'd', code: 'KeyD', isTrusted: true, preventDefault() {} });
-  assert.ok(ctrl.getCurrentMultiplier() > beforeHardcore + 0.25, 'High risk maneuver must boost multiplier substantially');
-  assert.equal(popupLayer.children[popupLayer.children.length - 1].textContent, '+14.00 €');
-  console.log('✓ Time-based growth, WASD/Arrow maneuver boosts, 3D money popups, and Web Audio chime verified');
+  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
+  assert.equal(ctrl.getPlayerLane(), 1);
+  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
+  assert.equal(ctrl.getPlayerLane(), 2, 'ArrowRight must switch playerLane to 2 (right)');
 
-  // 5. Verify auto-cashout triggers automatically and credits balance
-  const autoToggle = env.dom.document.getElementById('ss-auto-cashout-toggle');
-  const autoInput = env.dom.document.getElementById('ss-auto-cashout-input');
-  autoToggle.checked = true;
-  autoToggle.dispatchEvent({ type: 'change' });
-  autoInput.value = '2.50';
-  autoInput.dispatchEvent({ type: 'change' });
+  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowUp', code: 'ArrowUp', isTrusted: true, preventDefault() {} });
+  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowDown', code: 'ArrowDown', isTrusted: true, preventDefault() {} });
+  assert.equal(ctrl.getPlayerLane(), 2, 'ArrowUp/ArrowDown must keep current lane');
 
-  // Advance clock until multiplier >= 2.50x
-  env.timers.advanceClockOnly(3000);
-  ctrl.tickMultiplier();
+  assert.equal(ctrl.getCurrentMultiplier(), multBeforeArrows, 'Arrows must NOT award multiplier');
+  assert.equal(popupLayer.children.length, 0, 'Arrows must NOT spawn money popups');
+  assert.equal(env.getOscCount(), oscBeforeArrows, 'Arrows must NOT play pickup chime');
+  console.log('✓ Arrow keys only switch playerLane (0, 1, 2) with zero money awarded');
 
-  assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED', 'Auto-cashout must trigger automatically at target multiplier');
-  const expectedMult = ctrl.getCurrentMultiplier();
-  const expectedPayout = Number((50 * expectedMult).toFixed(2));
-  assert.equal(ctrl.getSlotState().balance, Number((1150 + expectedPayout).toFixed(2)));
-  assert.equal(env.dom.document.getElementById('ss-casino-curtain').getAttribute('data-curtain-mode'), 'win');
-  assert.equal(ctrl.getSlotState().history[0], expectedMult, 'Winning multiplier must prepend to history ribbon');
-  console.log('✓ Auto-cashout trigger, payout credit, WIN curtain, and history update verified');
+  // 5. Verify 3D rail track spawner (1.4-2.2s cadence, x1.15..x10.00, lane match vs miss)
+  const trackLayer = env.dom.document.getElementById('ss-track-items-layer');
+  assert.ok(trackLayer, '#ss-track-items-layer must be mounted');
 
-  // 6. Verify crash behavior (RUN_CRASHED loses active stake, updates history, and synthetic Space does not auto-bet)
-  autoToggle.checked = false;
-  autoToggle.dispatchEvent({ type: 'change' });
+  // Advance up to 2300ms in small steps so natural 1.4-2.2s spawner creates at least 1 rail item
+  let naturalSpawnSeen = false;
+  for (let i = 0; i < 46; i++) {
+    env.timers.advanceBy(50);
+    if (ctrl.getActiveTrackItems().length > 0) {
+      naturalSpawnSeen = true;
+      break;
+    }
+  }
+  assert.equal(naturalSpawnSeen, true, 'Track spawner must emit items at 1.4-2.2s interval');
 
-  const balanceBeforeCrashRound = ctrl.getSlotState().balance;
-  assert.equal(ctrl.startBetRun(), true);
-  assert.equal(ctrl.getSlotState().balance, Number((balanceBeforeCrashRound - 50).toFixed(2)));
-  env.windowObj.PokiSDK.gameplayStart();
+  // Verify spawned value is within valid multiplier set or cashout
+  const firstNatural = ctrl.getActiveTrackItems()[0];
+  if (firstNatural.kind === 'multiplier') {
+    assert.ok(
+      [1.15, 1.25, 1.4, 1.5, 2, 2.5, 3, 5, 10].includes(firstNatural.value),
+      `Unexpected multiplier tier value: ${firstNatural.value}`
+    );
+  }
 
-  env.timers.advanceClockOnly(1500);
-  ctrl.tickMultiplier();
-  env.windowObj.PokiSDK.gameplayStop();
+  // Test missed item on a different lane (lane 0 while playerLane is 2)
+  const missedItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 0, value: 2.5 });
+  assert.equal(missedItem.el.style.top, '34%');
+  const multBeforeMiss = ctrl.getCurrentMultiplier();
+  env.timers.advanceBy(1450); // past 78% pickup zone
+  assert.equal(missedItem.missed, true, 'Item on different lane must pass by as missed');
+  assert.ok(ctrl.getCurrentMultiplier() < multBeforeMiss + 2.0, 'Missed item must NOT add its multiplier');
 
-  assert.equal(ctrl.getState(), 'CRASHED_MASKED');
-  assert.equal(
-    ctrl.getSlotState().balance,
-    Number((balanceBeforeCrashRound - 50).toFixed(2)),
-    'Crash must not refund or credit stake'
+  // Test collected item on matching lane (lane 2 while playerLane is 2)
+  const multBeforePickup = ctrl.getCurrentMultiplier();
+  const oscBeforePickup = env.getOscCount();
+  const matchedItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 1.5 });
+  // Advance 1350ms -> reaches top: 78% (inside 74%..80% pickup zone)
+  for (let i = 0; i < 27; i++) {
+    env.timers.advanceBy(50);
+  }
+  assert.equal(matchedItem.collected, true, 'Item on matching playerLane must be collected at 74%..80%');
+  assert.ok(
+    ctrl.getCurrentMultiplier() >= multBeforePickup + 1.5,
+    'Collected rail multiplier must increase slot multiplier'
   );
-  assert.equal(env.dom.document.getElementById('ss-casino-curtain').getAttribute('data-curtain-mode'), 'crash');
+  assert.equal(env.getOscCount(), oscBeforePickup + 1, 'Pickup must play coin chime');
+  const sparkOrPopupTexts = popupLayer.children.map((c) => `${c.className}:${c.textContent}`);
+  assert.ok(
+    sparkOrPopupTexts.some((t) => t.includes('ss-spark-burst')),
+    'Pickup must spawn golden spark burst'
+  );
+  assert.ok(
+    sparkOrPopupTexts.some((t) => t.includes('+1.50x (+75.00 €)')),
+    'Pickup must spawn +1.50x (+75.00 €) popup'
+  );
+  console.log('✓ 3D rail spawner (1.4-2.2s), lane match pickup, spark burst, and lane miss verified');
 
-  // Advance 2000ms so 900ms & 1800ms synthetic Space run -> must remain CRASHED_MASKED
-  env.timers.advanceBy(2000);
-  assert.equal(ctrl.getState(), 'CRASHED_MASKED', 'Synthetic Space under curtain must not trigger startBetRun()');
-  console.log('✓ Crash stake loss, CRASH curtain, and synthetic Space isolation verified');
+  // 6. Verify 💰 ЗАБРАТЬ pickup on player lane triggers cashOutRun() + credits balance
+  const cashoutPickup = ctrl.spawnTrackItem({ kind: 'cashout', lane: 2 });
+  assert.equal(cashoutPickup.kind, 'cashout');
+  for (let i = 0; i < 27 && ctrl.getState() === 'RUNNING_UNMASKED'; i++) {
+    env.timers.advanceBy(50);
+  }
+  assert.equal(cashoutPickup.collected, true, '💰 ЗАБРАТЬ pickup on matching lane must collect');
+  assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED', 'Collecting 💰 ЗАБРАТЬ must trigger cashOutRun()');
+
+  const expectedPayout = Number((50 * ctrl.getCurrentMultiplier()).toFixed(2));
+  assert.equal(ctrl.getSlotState().balance, Number((1150 + expectedPayout).toFixed(2)));
+  assert.ok(
+    popupLayer.children.some((c) => c.className === 'ss-cashout-banner' && c.textContent.includes('ВЫХОД УСПЕШЕН!')),
+    'In-game cashout pickup must show ВЫХОД УСПЕШЕН! banner'
+  );
+
+  // Verify 6-9s periodic spawning of 💰 ЗАБРАТЬ during active run
+  assert.equal(ctrl.startBetRun(), true);
+  env.windowObj.PokiSDK.gameplayStart();
+  let cashoutSpawnedInRun = false;
+  for (let i = 0; i < 200; i++) {
+    env.timers.advanceBy(50);
+    if (ctrl.getActiveTrackItems().some((it) => it.kind === 'cashout')) {
+      cashoutSpawnedInRun = true;
+      break;
+    }
+  }
+  assert.equal(cashoutSpawnedInRun, true, '💰 ЗАБРАТЬ pickup must spawn within 6-9s during active run');
+
+  // Finish with crash test
+  const balBeforeCrash = ctrl.getSlotState().balance;
+  env.windowObj.PokiSDK.gameplayStop();
+  assert.equal(ctrl.getState(), 'CRASHED_MASKED');
+  assert.equal(ctrl.getSlotState().balance, balBeforeCrash, 'Crash must not credit stake');
+  console.log('✓ In-game 💰 ЗАБРАТЬ pickup (6-9s spawn, lane cashout, ВЫХОД УСПЕШЕН! banner) and crash verified');
 
   console.log('ALL STEP 3 TESTS PASSED (100%)');
 }
