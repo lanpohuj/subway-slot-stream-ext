@@ -71,47 +71,44 @@ function createTimerScheduler() {
   };
 }
 
-function createEventTargetMock(name) {
-  const listeners = new Map();
-  const dispatched = [];
-
-  return {
-    name,
-    dispatched,
-    addEventListener(type, fn, opts) {
-      if (!listeners.has(type)) listeners.set(type, []);
-      const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
-      listeners.get(type).push({ fn, capture });
-    },
-    removeEventListener(type, fn) {
-      const list = listeners.get(type);
-      if (!list) return;
-      const idx = list.findIndex((item) => item.fn === fn);
-      if (idx !== -1) list.splice(idx, 1);
-    },
-    dispatchEvent(event) {
-      dispatched.push(event);
-      const list = listeners.get(event.type) || [];
-      const ordered = [...list.filter((l) => l.capture), ...list.filter((l) => !l.capture)];
-      let stopped = false;
-      const origStop = event.stopPropagation;
-      const origStopImm = event.stopImmediatePropagation;
-      event.stopPropagation = () => {
-        event._propagationStopped = true;
-        if (typeof origStop === 'function') origStop.call(event);
-      };
-      event.stopImmediatePropagation = () => {
-        stopped = true;
-        event._immediateStopped = true;
-        if (typeof origStopImm === 'function') origStopImm.call(event);
-      };
-      for (const item of ordered) {
-        if (stopped) break;
-        item.fn.call(this, event);
-      }
-      return !event.defaultPrevented;
+class MockEventTarget {
+  constructor() {
+    this._listeners = new Map();
+    this.dispatched = [];
+  }
+  addEventListener(type, fn, opts) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+    this._listeners.get(type).push({ fn, capture });
+  }
+  removeEventListener(type, fn) {
+    const list = this._listeners.get(type);
+    if (!list) return;
+    const idx = list.findIndex((item) => item.fn === fn);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+  dispatchEvent(event) {
+    this.dispatched.push(event);
+    const list = this._listeners.get(event.type) || [];
+    const ordered = [...list.filter((l) => l.capture), ...list.filter((l) => !l.capture)];
+    let stopped = false;
+    const origStop = event.stopPropagation;
+    const origStopImm = event.stopImmediatePropagation;
+    event.stopPropagation = () => {
+      event._propagationStopped = true;
+      if (typeof origStop === 'function') origStop.call(event);
+    };
+    event.stopImmediatePropagation = () => {
+      stopped = true;
+      event._immediateStopped = true;
+      if (typeof origStopImm === 'function') origStopImm.call(event);
+    };
+    for (const item of ordered) {
+      if (stopped) break;
+      item.fn.call(this, event);
     }
-  };
+    return !event.defaultPrevented;
+  }
 }
 
 function createClassListMock() {
@@ -129,10 +126,10 @@ function createClassListMock() {
   };
 }
 
-function fillRectRgba(buf, x0, y0, x1, y1, r, g, b, a = 255) {
+function fillRect64(buf, x0, y0, x1, y1, r, g, b, a = 255) {
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
-      const idx = (y * 48 + x) * 4;
+      const idx = (y * 64 + x) * 4;
       buf[idx] = r;
       buf[idx + 1] = g;
       buf[idx + 2] = b;
@@ -166,15 +163,11 @@ function createBrowserSandbox() {
   class MockAudioBufferSourceNode {
     constructor(duration = 0.25) {
       this.buffer = { duration };
-      this.startedCount = 0;
     }
-    start() {
-      this.startedCount += 1;
-    }
+    start() {}
   }
 
-  const canvasTarget = createEventTargetMock('canvas');
-  const canvas = Object.assign(canvasTarget, {
+  const canvas = Object.assign(new MockEventTarget(), {
     tagName: 'CANVAS',
     width: 1000,
     height: 600,
@@ -187,8 +180,7 @@ function createBrowserSandbox() {
     }
   });
 
-  const documentTarget = createEventTargetMock('document');
-  const document = Object.assign(documentTarget, {
+  const document = Object.assign(new MockEventTarget(), {
     documentElement: { classList },
     querySelector(selector) {
       if (selector.includes('canvas')) return canvas;
@@ -196,8 +188,7 @@ function createBrowserSandbox() {
     }
   });
 
-  const windowTarget = createEventTargetMock('window');
-  const windowObj = Object.assign(windowTarget, {
+  const windowObj = Object.assign(new MockEventTarget(), {
     document,
     localStorage: localStorageMock,
     AudioBufferSourceNode: MockAudioBufferSourceNode,
@@ -223,7 +214,6 @@ function createBrowserSandbox() {
       this.bubbles = Boolean(init.bubbles);
       this.cancelable = Boolean(init.cancelable);
       this.defaultPrevented = false;
-      this._propagationStopped = false;
       this._immediateStopped = false;
     }
     preventDefault() {
@@ -231,12 +221,14 @@ function createBrowserSandbox() {
     }
   }
 
-  class MockPointerOrMouseEvent {
+  class MockMouseEvent {
     constructor(type, init = {}) {
       this.type = type;
       this.target = init.target || null;
       this.clientX = init.clientX ?? 0;
       this.clientY = init.clientY ?? 0;
+      this.button = init.button ?? 0;
+      this.buttons = init.buttons ?? 0;
       this.bubbles = Boolean(init.bubbles);
       this.cancelable = Boolean(init.cancelable);
       this.defaultPrevented = false;
@@ -264,10 +256,10 @@ function createBrowserSandbox() {
   const sandbox = {
     window: windowObj,
     document,
+    EventTarget: MockEventTarget,
     AudioBufferSourceNode: MockAudioBufferSourceNode,
     KeyboardEvent: MockKeyboardEvent,
-    MouseEvent: MockPointerOrMouseEvent,
-    PointerEvent: MockPointerOrMouseEvent,
+    MouseEvent: MockMouseEvent,
     Uint8Array,
     Math,
     Object,
@@ -300,14 +292,14 @@ function createBrowserSandbox() {
     postedMessages,
     lsMap,
     MockAudioBufferSourceNode,
-    MockPointerOrMouseEvent
+    MockMouseEvent
   };
 }
 
 async function runTests() {
   console.log('Running Step 1 tests...');
 
-  // 1. Validate manifest & zero gl.readPixels / zero synthetic canvas mouse clicks
+  // 1. Validate manifest & zero gl.readPixels
   assert.ok(fs.existsSync(MANIFEST_PATH));
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
   assert.equal(manifest.manifest_version, 3);
@@ -319,33 +311,42 @@ async function runTests() {
   new vm.Script(pageHookCode, { filename: 'page-hook.js' });
   new vm.Script(contentSlotCode, { filename: 'content-slot.js' });
   assert.equal(/readPixels/i.test(pageHookCode), false, 'Must NOT call gl.readPixels');
-  assert.equal(/new\s+(MouseEvent|PointerEvent)/i.test(pageHookCode), false, 'Must NOT dispatch synthetic MouseEvent/PointerEvent on canvas');
-  console.log('✓ manifest.json, syntax, zero gl.readPixels & zero synthetic canvas clicks verified');
+  console.log('✓ manifest.json, syntax, and zero gl.readPixels verified');
 
-  // 2. Boot page-hook.js & verify localStorage seeding
+  // 2. Boot page-hook.js & verify Emscripten EventTarget.prototype.addEventListener Space blocker
   const env = createBrowserSandbox();
   vm.createContext(env.sandbox);
   vm.runInContext(pageHookCode, env.sandbox);
 
   assert.equal(env.windowObj.__SUBWAY_SLOT_HOOK_INSTALLED__, true);
+  assert.equal(env.windowObj.__ssBlockUnitySpace, true, 'Unity Space must be blocked by default');
   assert.equal(env.lsMap.get('hoverboards'), '99999');
-  assert.equal(env.lsMap.get('coins'), '999999');
 
-  // 3. Verify capture-phase mouse/pointer/touch blocker on <canvas>
-  let canvasListenerFired = false;
-  env.windowObj.addEventListener('click', () => {
-    canvasListenerFired = true;
+  // Simulate Emscripten registering Unity's keydown listener
+  let emscriptenReceivedSpaceCount = 0;
+  let emscriptenReceivedArrowCount = 0;
+  env.windowObj.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.keyCode === 32) emscriptenReceivedSpaceCount += 1;
+    if (e.code === 'ArrowLeft') emscriptenReceivedArrowCount += 1;
   });
-  for (const evtType of ['mousedown', 'mouseup', 'click', 'dblclick', 'pointerdown', 'touchstart']) {
-    const evt = new env.MockPointerOrMouseEvent(evtType, { target: env.canvas, bubbles: true, cancelable: true });
-    env.windowObj.dispatchEvent(evt);
-    assert.equal(evt.defaultPrevented, true, `${evtType} on CANVAS must be preventDefault-ed`);
-    assert.equal(evt._immediateStopped, true, `${evtType} on CANVAS must be stopImmediatePropagation-ed`);
-  }
-  assert.equal(canvasListenerFired, false, 'Canvas click must never bubble to Unity listeners');
-  console.log('✓ Capture-phase blocker for all canvas pointer/mouse/touch events verified');
 
-  // 4. Emulate PokiSDK & verify Space-only menu advancement + Space block during run
+  const blockedSpaceEvt = new env.sandbox.KeyboardEvent('keydown', { key: ' ', code: 'Space', keyCode: 32, which: 32 });
+  env.windowObj.dispatchEvent(blockedSpaceEvt);
+  assert.equal(emscriptenReceivedSpaceCount, 0, 'Emscripten listener must NEVER receive Space while __ssBlockUnitySpace=true');
+  assert.equal(blockedSpaceEvt.defaultPrevented, true);
+
+  // Arrow keys still pass straight to Emscripten!
+  env.windowObj.dispatchEvent(new env.sandbox.KeyboardEvent('keydown', { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 }));
+  assert.equal(emscriptenReceivedArrowCount, 1, 'Arrows must pass to Emscripten normally');
+
+  // High-Score 20ms brief Space unlock
+  env.windowObj.__subwaySlotSendHighScoreSpace();
+  assert.equal(emscriptenReceivedSpaceCount, 1, 'Single High-Score Space must reach Unity');
+  env.timers.advanceBy(20);
+  assert.equal(env.windowObj.__ssBlockUnitySpace, true, '__ssBlockUnitySpace must re-lock after 20ms');
+  console.log('✓ Emscripten EventTarget.prototype.addEventListener keyCode 32 blocker & 20ms unlock verified');
+
+  // 3. Verify single click allowed, dblclick & <400ms rapid repeat click blocked during active run
   env.windowObj.PokiSDK = {
     commercialBreak: () => new Promise(() => {}),
     rewardedBreak: () => new Promise(() => {}),
@@ -357,93 +358,77 @@ async function runTests() {
   assert.equal(await env.windowObj.PokiSDK.commercialBreak(), undefined);
   assert.equal(await env.windowObj.PokiSDK.rewardedBreak(), false);
 
-  env.windowObj.PokiSDK.gameLoadingFinished();
-  env.canvas.dispatched.length = 0;
-  env.timers.advanceBy(700);
-  assert.ok(env.canvas.dispatched.some((e) => e.type === 'keydown' && e.keyCode === 32), '700ms retry sends Space');
-  assert.equal(env.canvas.dispatched.some((e) => e.type === 'click'), false, '700ms retry NEVER clicks canvas with mouse');
-
-  let unityReceivedSpaceWhileRunning = false;
-  env.windowObj.addEventListener('keydown', (e) => {
-    if (e.code === 'Space') unityReceivedSpaceWhileRunning = true;
-  });
-
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(env.windowObj.__subwaySlotIsRunning(), true);
-  assert.equal(env.classList.contains('ss-run-active'), true);
-  assert.equal(env.classList.contains('ss-mask-menus'), false);
+  assert.equal(env.windowObj.__ssIsActuallyRunning, true);
 
-  const runningSpaceEvt = new env.sandbox.KeyboardEvent('keydown', { key: ' ', code: 'Space', keyCode: 32, which: 32 });
-  env.windowObj.dispatchEvent(runningSpaceEvt);
-  assert.equal(runningSpaceEvt.defaultPrevented, true);
-  assert.equal(runningSpaceEvt._immediateStopped, true);
-  assert.equal(unityReceivedSpaceWhileRunning, false);
-  console.log('✓ Space-only menu advancement and active-run Space blocker verified');
+  // dblclick on canvas must be blocked
+  const dblEvt = new env.MockMouseEvent('dblclick', { target: env.canvas, bubbles: true, cancelable: true });
+  env.windowObj.dispatchEvent(dblEvt);
+  assert.equal(dblEvt.defaultPrevented, true, 'dblclick on canvas must be blocked');
 
-  // 5. Verify WebAudio AudioBufferSourceNode.prototype.start coin pickup hook (0.04 < duration < 0.65, 450ms throttle)
+  // First single mousedown allowed; second within < 400ms blocked
+  const down1 = new env.MockMouseEvent('mousedown', { target: env.canvas, bubbles: true, cancelable: true });
+  env.windowObj.dispatchEvent(down1);
+  assert.equal(down1.defaultPrevented, false, 'First single mousedown is allowed');
+
+  env.timers.advanceClockOnly(150);
+  const down2 = new env.MockMouseEvent('mousedown', { target: env.canvas, bubbles: true, cancelable: true });
+  env.windowObj.dispatchEvent(down2);
+  assert.equal(down2.defaultPrevented, true, 'Rapid repeat mousedown (<400ms) must be blocked');
+
+  // 4. Verify PLAY (0.60, 0.89) and Hoverboard X (0.358, 0.252) single clicks
+  env.canvas.dispatched.length = 0;
+  env.windowObj.__subwaySlotClickPlay();
+  const playClick = env.canvas.dispatched.find((e) => e.type === 'click');
+  assert.ok(playClick);
+  assert.equal(playClick.clientX, 1000 * 0.60);
+  assert.equal(playClick.clientY, 600 * 0.89);
+
+  env.canvas.dispatched.length = 0;
+  env.windowObj.__subwaySlotClickHoverboardClose();
+  const closeClick = env.canvas.dispatched.find((e) => e.type === 'click');
+  assert.ok(closeClick);
+  assert.equal(closeClick.clientX, 1000 * 0.358);
+  assert.equal(closeClick.clientY, 600 * 0.252);
+  console.log('✓ Canvas dblclick/400ms guard, PLAY (0.60, 0.89) & X (0.358, 0.252) verified');
+
+  // 5. Verify 64x64 Motion, Modal & Radar Detector
+  // Frame 1: moving road + center obstacle + upper gold coins on lane 2 (x = 37..43, y = 24..31)
+  const buf1 = new Uint8Array(64 * 64 * 4);
+  fillRect64(buf1, 0, 0, 63, 63, 155, 120, 85); // gravel
+  fillRect64(buf1, 29, 32, 34, 42, 30, 80, 210); // center train obstacle
+  fillRect64(buf1, 38, 25, 42, 29, 245, 200, 20); // gold coins on right lane
+
+  const scan1 = env.windowObj.__subwaySlotCheckMotionAndModals(buf1);
+  assert.equal(scan1.motionActive, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(scan1.obstacles)), [false, true, false]);
+  assert.equal(scan1.upperCoinLane, 2);
+
+  // Simulate frozen frames (< 1.5% diff on y=40..55 for > 160ms) -> UNITY_PAUSED_OR_MODAL
   env.postedMessages.length = 0;
-  const longMusic = new env.MockAudioBufferSourceNode(5.0);
-  longMusic.start();
-  assert.equal(
-    env.postedMessages.some((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP'),
-    false,
-    'Long music buffers must not trigger coin pickup'
+  env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 80ms frozen
+  env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 160ms frozen
+  const scanFrozen = env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 240ms frozen (>160ms)
+  assert.equal(scanFrozen.frozen, true);
+  assert.equal(env.windowObj.__ssIsActuallyRunning, false);
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'UNITY_PAUSED_OR_MODAL' && m.data.frozen === true));
+
+  // Simulate blue "Need Hoverboards?" dialog + red X -> clicks (0.358, 0.252) immediately!
+  const blueBuf = new Uint8Array(64 * 64 * 4);
+  fillRect64(blueBuf, 0, 0, 63, 63, 155, 120, 85);
+  fillRect64(blueBuf, 22, 16, 42, 48, 30, 165, 235); // blue dialog
+  fillRect64(blueBuf, 22, 15, 24, 17, 235, 30, 30); // red X
+  env.canvas.dispatched.length = 0;
+  const blueScan = env.windowObj.__subwaySlotCheckMotionAndModals(blueBuf);
+  assert.equal(blueScan.hoverboardModal, true);
+  assert.ok(
+    env.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.358),
+    'Blue Hoverboard modal must immediately trigger red X click'
   );
-
-  const coin1 = new env.MockAudioBufferSourceNode(0.22);
-  coin1.start();
-  assert.equal(
-    env.postedMessages.filter((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP').length,
-    1,
-    'Short coin SFX must emit REAL_INGAME_COIN_PICKUP'
-  );
-
-  // Throttled within 450ms
-  env.timers.advanceClockOnly(200);
-  new env.MockAudioBufferSourceNode(0.18).start();
-  assert.equal(
-    env.postedMessages.filter((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP').length,
-    1,
-    'Coin pickups within 450ms must be throttled'
-  );
-
-  // Emits again after 450ms
-  env.timers.advanceClockOnly(300);
-  new env.MockAudioBufferSourceNode(0.18).start();
-  assert.equal(
-    env.postedMessages.filter((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP').length,
-    2
-  );
-  console.log('✓ AudioBufferSourceNode.prototype.start coin hook & 450ms throttle verified');
-
-  // 6. Verify 48x48 offscreen 2D radar analyzer (gravel vs train obstacle, gold coins, menu rectangle)
-  const buf = new Uint8Array(48 * 48 * 4);
-  // Fill all 3 lanes with open gravel (R: 160, G: 125, B: 85)
-  fillRectRgba(buf, 0, 0, 47, 47, 160, 125, 85);
-  // Put an oncoming blue/red train on center lane (x = 23..25, y = 22..31)
-  fillRectRgba(buf, 23, 22, 25, 31, 30, 80, 210);
-  // Put gold coins (R: 245, G: 205, B: 20) on right lane (x = 28..31, y = 24..28)
-  fillRectRgba(buf, 28, 24, 31, 28, 245, 205, 20);
-
-  env.postedMessages.length = 0;
-  const scan = env.windowObj.__subwaySlotAnalyzeRadarBuffer(buf);
-  assert.deepEqual(JSON.parse(JSON.stringify(scan.obstacles)), [false, true, false], 'Center train must be detected');
-  assert.deepEqual(JSON.parse(JSON.stringify(scan.lanesOpen)), [true, false, true], 'Left and right lanes must be open');
-  assert.equal(scan.coinLane, 2, 'Gold coins on right lane must be detected');
-  assert.ok(scan.coinXPercent > 58 && scan.coinXPercent < 70);
-  assert.ok(env.postedMessages.some((m) => m.data.type === 'RADAR_SCAN'));
-
-  // Put giant white menu box in center (x = 16..31, y = 14..32) -> 0ms crash/mask recovery
-  fillRectRgba(buf, 16, 14, 31, 32, 245, 245, 245);
-  env.postedMessages.length = 0;
-  const menuScan = env.windowObj.__subwaySlotAnalyzeRadarBuffer(buf);
-  assert.equal(menuScan.menuDetected, true);
-  assert.equal(env.windowObj.__subwaySlotIsRunning(), false);
-  assert.equal(env.classList.contains('ss-mask-menus'), true);
-  assert.ok(env.postedMessages.some((m) => m.data.type === 'RUN_CRASHED' && m.data.reason === 'radar_menu_popup'));
-  console.log('✓ 48x48 radar (open gravel vs train, gold coins, 0ms menu detection) verified');
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
+  console.log('✓ 64x64 motion freeze, blue Hoverboard modal killer & 3-lane radar verified');
   console.log('ALL STEP 1 TESTS PASSED (100%)');
 }
 

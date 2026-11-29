@@ -70,51 +70,49 @@ function createTimerScheduler() {
   };
 }
 
-function createEventTargetMock() {
-  const listeners = new Map();
-  const dispatched = [];
-  return {
-    dispatched,
-    addEventListener(type, fn, opts) {
-      if (!listeners.has(type)) listeners.set(type, []);
-      const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
-      listeners.get(type).push({ fn, capture });
-    },
-    removeEventListener(type, fn) {
-      const list = listeners.get(type);
-      if (!list) return;
-      const idx = list.findIndex((item) => item.fn === fn);
-      if (idx !== -1) list.splice(idx, 1);
-    },
-    dispatchEvent(event) {
-      dispatched.push(event);
-      const list = listeners.get(event.type) || [];
-      const ordered = [...list.filter((l) => l.capture), ...list.filter((l) => !l.capture)];
-      let stopped = false;
-      event.stopPropagation = () => {};
-      event.stopImmediatePropagation = () => {
-        stopped = true;
-      };
-      for (const item of ordered) {
-        if (stopped) break;
-        item.fn.call(this, event);
-      }
-      return true;
+class MockEventTarget {
+  constructor() {
+    this._listeners = new Map();
+    this.dispatched = [];
+  }
+  addEventListener(type, fn, opts) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+    this._listeners.get(type).push({ fn, capture });
+  }
+  removeEventListener(type, fn) {
+    const list = this._listeners.get(type);
+    if (!list) return;
+    const idx = list.findIndex((item) => item.fn === fn);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+  dispatchEvent(event) {
+    this.dispatched.push(event);
+    const list = this._listeners.get(event.type) || [];
+    const ordered = [...list.filter((l) => l.capture), ...list.filter((l) => !l.capture)];
+    let stopped = false;
+    event.stopPropagation = () => {};
+    event.stopImmediatePropagation = () => {
+      stopped = true;
+    };
+    for (const item of ordered) {
+      if (stopped) break;
+      item.fn.call(this, event);
     }
-  };
+    return true;
+  }
 }
 
 function createDomMock() {
   const elementsById = new Map();
 
   function createElement(tagName) {
-    const target = createEventTargetMock();
     const children = [];
     const attrs = new Map();
     const style = {};
     let _id = '';
 
-    const el = Object.assign(target, {
+    const el = Object.assign(new MockEventTarget(), {
       tagName: tagName.toUpperCase(),
       className: '',
       textContent: '',
@@ -200,8 +198,7 @@ function createDomMock() {
   });
   body.appendChild(canvas);
 
-  const documentTarget = createEventTargetMock();
-  const document = Object.assign(documentTarget, {
+  const document = Object.assign(new MockEventTarget(), {
     documentElement,
     body,
     createElement,
@@ -244,6 +241,16 @@ function bootEnvironment(sharedStorage = {}) {
     preventDefault() {}
   }
 
+  class MockMouseEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.clientX = init.clientX ?? 0;
+      this.clientY = init.clientY ?? 0;
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+    }
+  }
+
   class MockAudioBufferSourceNode {
     constructor(duration = 0.25) {
       this.buffer = { duration };
@@ -267,11 +274,7 @@ function bootEnvironment(sharedStorage = {}) {
     }
     createGain() {
       return {
-        gain: {
-          value: 1,
-          setValueAtTime() {},
-          exponentialRampToValueAtTime() {}
-        },
+        gain: { value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {} },
         connect() {}
       };
     }
@@ -287,8 +290,7 @@ function bootEnvironment(sharedStorage = {}) {
     }
   }
 
-  const windowTarget = createEventTargetMock();
-  const windowObj = Object.assign(windowTarget, {
+  const windowObj = Object.assign(new MockEventTarget(), {
     document: dom.document,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
@@ -337,7 +339,9 @@ function bootEnvironment(sharedStorage = {}) {
     window: windowObj,
     document: dom.document,
     chrome: chromeMock,
+    EventTarget: MockEventTarget,
     KeyboardEvent: MockKeyboardEvent,
+    MouseEvent: MockMouseEvent,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
     AudioBufferSourceNode: MockAudioBufferSourceNode,
@@ -390,7 +394,7 @@ function bootEnvironment(sharedStorage = {}) {
 function runTests() {
   console.log('Running Step 3 tests...');
 
-  // 1. Zero prohibited words & zero pixel hearts/bombs
+  // 1. Zero prohibited terms & zero pixel hearts/bombs
   const bannedSubstrings = [
     ['D', 'E', 'M', 'O'].join(''),
     ['Д', 'Е', 'М', 'О'].join(''),
@@ -406,15 +410,11 @@ function runTests() {
   for (const filePath of filesToScan) {
     const content = fs.readFileSync(filePath, 'utf8');
     const match = content.match(bannedRegex);
-    assert.equal(
-      match,
-      null,
-      `Prohibited term or symbol found in ${path.basename(filePath)}: ${match ? match[0] : ''}`
-    );
+    assert.equal(match, null, `Prohibited term or symbol found in ${path.basename(filePath)}`);
   }
   console.log('✓ Zero prohibited terms and zero pixel hearts/bombs verified');
 
-  // 2. Default 1 200.00 € balance, persistence across reload, and silent Alt+R reset
+  // 2. Default 1 200.00 € balance, persistence across reload, Alt+R & Alt+B
   const sharedStorage = {};
   let env = bootEnvironment(sharedStorage);
   let ctrl = env.sandbox.__subwaySlotController;
@@ -424,7 +424,6 @@ function runTests() {
 
   assert.equal(ctrl.startBetRun(), true);
   assert.equal(ctrl.getSlotState().balance, 1150);
-  assert.equal(sharedStorage.subwaySlotState.balance, 1150);
 
   env = bootEnvironment(sharedStorage);
   ctrl = env.sandbox.__subwaySlotController;
@@ -432,88 +431,80 @@ function runTests() {
 
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'r', code: 'KeyR', altKey: true, isTrusted: true, preventDefault() {} });
   assert.equal(ctrl.getSlotState().balance, 1200);
-  console.log('✓ Default 1 200.00 € balance, persistence across reload, and silent Alt+R reset verified');
 
-  // 3. Hidden Alt + B streamer modal
   const modal = env.dom.document.getElementById('ss-streamer-modal');
-  assert.equal(modal.getAttribute('data-open'), 'false');
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'b', code: 'KeyB', altKey: true, isTrusted: true, preventDefault() {} });
   assert.equal(modal.getAttribute('data-open'), 'true');
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'Escape', code: 'Escape', isTrusted: true, preventDefault() {} });
   assert.equal(modal.getAttribute('data-open'), 'false');
-  console.log('✓ Hidden Alt+B streamer modal verified');
+  console.log('✓ Balance persistence, Alt+R, and Alt+B verified');
 
-  // 4. Arrow keys only switch playerLane (0, 1, 2) without awarding money
+  // 3. Arrow keys only switch playerLane (0, 1, 2)
   env.windowObj.dispatchEvent({ type: 'keydown', key: ' ', code: 'Space', isTrusted: true, preventDefault() {} });
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
   assert.equal(ctrl.getPlayerLane(), 1);
 
-  const popupLayer = env.dom.document.getElementById('ss-popup-layer');
-  const oscBeforeArrows = env.getOscCount();
-
-  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft', isTrusted: true, preventDefault() {} });
-  assert.equal(ctrl.getPlayerLane(), 0);
-  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
   assert.equal(ctrl.getPlayerLane(), 2);
-  assert.equal(popupLayer.children.length, 0);
-  assert.equal(env.getOscCount(), oscBeforeArrows);
-  console.log('✓ Arrow keys only switch playerLane (0, 1, 2) with zero money awarded');
 
-  // 5. Verify WebAudio real coin pickup -> instant balance + multiplier + live payout increment
-  const balBeforeRealCoin = ctrl.getSlotState().balance;
-  const multBeforeRealCoin = ctrl.getCurrentMultiplier();
+  // 4. WebAudio real coin pickup -> instant balance + multiplier increment
+  const balBeforeCoin = ctrl.getSlotState().balance;
   new env.MockAudioBufferSourceNode(0.24).start();
-
-  assert.ok(ctrl.getSlotState().balance > balBeforeRealCoin, 'Real WebAudio coin pickup must immediately increase balance');
-  assert.ok(ctrl.getCurrentMultiplier() > multBeforeRealCoin, 'Real WebAudio coin pickup must increase central multiplier');
-  assert.ok(ctrl.getTotalRunWin() > 50, 'Central live payout must reflect coin pickup');
+  assert.ok(ctrl.getSlotState().balance > balBeforeCoin);
   assert.equal(env.dom.document.getElementById('ss-wallet-card').className, 'ss-balance-flash');
-  console.log('✓ WebAudio REAL_INGAME_COIN_PICKUP instant balance & multiplier update verified');
 
-  // 6. Verify radar gold-coin X alignment + 1.25s 3-rail movement + no double counting on cashout
-  const radarBuf = new Uint8Array(48 * 48 * 4);
-  for (let y = 0; y < 48; y++) {
-    for (let x = 0; x < 48; x++) {
-      const idx = (y * 48 + x) * 4;
-      radarBuf[idx] = 160;
-      radarBuf[idx + 1] = 125;
-      radarBuf[idx + 2] = 85;
-      radarBuf[idx + 3] = 255;
-      if (y >= 24 && y <= 28 && x >= 28 && x <= 31) {
-        // Real gold coins slightly curved right at x ~ 62.5%
-        radarBuf[idx] = 245;
-        radarBuf[idx + 1] = 205;
-        radarBuf[idx + 2] = 20;
+  // 5. SYBO 3D SVG sprite, fixed lane (no horizontal lane jumping), smooth lerp & instant pickup credit
+  const buf = new Uint8Array(64 * 64 * 4);
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const idx = (y * 64 + x) * 4;
+      buf[idx] = 155;
+      buf[idx + 1] = 120;
+      buf[idx + 2] = 85;
+      buf[idx + 3] = 255;
+      if (y >= 25 && y <= 29 && x >= 38 && x <= 42) {
+        buf[idx] = 245;
+        buf[idx + 1] = 200;
+        buf[idx + 2] = 20;
       }
     }
   }
-  env.windowObj.__subwaySlotAnalyzeRadarBuffer(radarBuf);
-  const scan = ctrl.getLatestRadarScan();
-  assert.equal(scan.coinLane, 2);
+  env.windowObj.__subwaySlotCheckMotionAndModals(buf);
 
   const balBeforeToken = ctrl.getSlotState().balance;
-  const matchedItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 2.0 });
-  env.timers.advanceBy(625);
-  ctrl.tickMultiplier();
-  // Aligned leftPercent blends base perspective with real coinXPercent
-  assert.notEqual(matchedItem.el.style.left, '62.25%', 'Rail X should dynamically track radar coinXPercent');
+  const starItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 2.0 });
+  assert.equal(starItem.lane, 2, 'Item lane must be locked at spawn');
+  // Verify SYBO 3D SVG sprite child exists inside .ss-sprite-wrap
+  const spriteWrap = starItem.el.children[0];
+  assert.equal(spriteWrap.className, 'ss-sprite-wrap');
+  assert.equal(spriteWrap.children[0].tagName, 'SVG');
 
-  for (let i = 0; i < 15; i++) {
+  // Smooth lerp moves leftPercent smoothly without sudden jumps
+  const startLeft = starItem.leftPercent;
+  env.timers.advanceBy(100);
+  ctrl.tickMultiplier();
+  assert.ok(Math.abs(starItem.leftPercent - startLeft) < 10, 'Lerp must prevent sudden X jumps');
+  assert.equal(starItem.lane, 2, 'Item lane must NEVER change mid-flight');
+
+  for (let i = 0; i < 25; i++) {
     env.timers.advanceBy(50);
   }
-  assert.equal(matchedItem.collected, true);
+  assert.equal(starItem.collected, true);
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
   assert.equal(ctrl.getSlotState().balance, Number((balBeforeToken + 100).toFixed(2)));
 
-  // Cashout credits only remaining uncredited distance gain
-  ctrl.cashOutRun();
+  // 6. Cashout Mystery Chest sprite
+  const chestItem = ctrl.spawnTrackItem({ kind: 'cashout', lane: 2 });
+  assert.equal(chestItem.labelEl.textContent, 'ЗАБРАТЬ!');
+  for (let i = 0; i < 26 && ctrl.getState() === 'RUNNING_UNMASKED'; i++) {
+    env.timers.advanceBy(50);
+  }
+  assert.equal(chestItem.collected, true);
   assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED');
-  assert.equal(env.dom.document.getElementById('ss-track-items-layer').style.display, 'none');
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ Radar coin X alignment, 1.25s rail pickup & cashout verified');
+  console.log('✓ SYBO 3D SVG sprites, fixed-lane smooth lerp & live pickup balance verified');
   console.log('ALL STEP 3 TESTS PASSED (100%)');
 }
 

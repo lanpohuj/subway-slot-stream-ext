@@ -90,6 +90,9 @@
   let lastPredictiveSteerMs = 0;
   let latestRadarScan = null;
   let lastRadarSteerMs = 0;
+  let unityWorldMoving = true;
+  let pausedStartedAtMs = 0;
+  let pausedTotalMs = 0;
 
   let balanceFlashTimer = null;
   let balanceCountUpHandle = null;
@@ -371,7 +374,8 @@
   }
 
   function computeTimeMultiplier(nowMs = Date.now()) {
-    const elapsedSec = Math.max(0, nowMs - runStartMs) / 1000;
+    const effectiveNow = unityWorldMoving ? nowMs : pausedStartedAtMs;
+    const elapsedSec = Math.max(0, effectiveNow - runStartMs - pausedTotalMs) / 1000;
     const riskCfg = RISK_CONFIG[slotState.risk] || RISK_CONFIG.x1;
     const timeGrowth = (0.14 * elapsedSec + 0.045 * elapsedSec * elapsedSec) * riskCfg.timeRate * slotState.speedScale;
     return Number((1 + timeGrowth).toFixed(2));
@@ -615,18 +619,126 @@
   }
 
   /**
-   * Spawn a 3D rail item (x1.20..x5.00 multiplier or 💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! booster)
-   * at the horizon (top: 38%, scale(0.28)).
+   * Build volumetric Subway Surfers style 3D SVG sprite (Star / Spray Can / Mystery Chest).
+   */
+  function buildSybo3DSpriteSvg(kind, tier) {
+    if (typeof document.createElementNS !== 'function') {
+      return null;
+    }
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    setAttrSafe(svg, 'viewBox', '0 0 120 110');
+    svg.setAttribute('class', 'ss-sprite-svg');
+
+    if (kind === 'cashout' || kind === 'exit') {
+      const boxFill = kind === 'cashout' ? '#f59e0b' : '#10b981';
+      const lidFill = kind === 'cashout' ? '#fde047' : '#6ee7b7';
+      const body = document.createElementNS(ns, 'rect');
+      body.setAttribute('x', '16');
+      body.setAttribute('y', '42');
+      body.setAttribute('width', '88');
+      body.setAttribute('height', '54');
+      body.setAttribute('rx', '12');
+      body.setAttribute('fill', boxFill);
+      body.setAttribute('stroke', '#090d16');
+      body.setAttribute('stroke-width', '6');
+
+      const lid = document.createElementNS(ns, 'polygon');
+      lid.setAttribute('points', '10,42 26,18 94,18 110,42');
+      lid.setAttribute('fill', lidFill);
+      lid.setAttribute('stroke', '#090d16');
+      lid.setAttribute('stroke-width', '6');
+      lid.setAttribute('stroke-linejoin', 'round');
+
+      const clasp = document.createElementNS(ns, 'rect');
+      clasp.setAttribute('x', '50');
+      clasp.setAttribute('y', '36');
+      clasp.setAttribute('width', '20');
+      clasp.setAttribute('height', '22');
+      clasp.setAttribute('rx', '4');
+      clasp.setAttribute('fill', '#ffffff');
+      clasp.setAttribute('stroke', '#090d16');
+      clasp.setAttribute('stroke-width', '5');
+
+      svg.appendChild(body);
+      svg.appendChild(lid);
+      svg.appendChild(clasp);
+      return svg;
+    }
+
+    if (tier === 'rare') {
+      // 3D Graffiti Spray Can
+      const body = document.createElementNS(ns, 'rect');
+      body.setAttribute('x', '34');
+      body.setAttribute('y', '30');
+      body.setAttribute('width', '52');
+      body.setAttribute('height', '68');
+      body.setAttribute('rx', '12');
+      body.setAttribute('fill', '#3b82f6');
+      body.setAttribute('stroke', '#090d16');
+      body.setAttribute('stroke-width', '6');
+
+      const shoulder = document.createElementNS(ns, 'polygon');
+      shoulder.setAttribute('points', '36,30 48,14 72,14 84,30');
+      shoulder.setAttribute('fill', '#e2e8f0');
+      shoulder.setAttribute('stroke', '#090d16');
+      shoulder.setAttribute('stroke-width', '5');
+
+      const nozzle = document.createElementNS(ns, 'rect');
+      nozzle.setAttribute('x', '52');
+      nozzle.setAttribute('y', '4');
+      nozzle.setAttribute('width', '16');
+      nozzle.setAttribute('height', '12');
+      nozzle.setAttribute('rx', '3');
+      nozzle.setAttribute('fill', '#67e8f9');
+      nozzle.setAttribute('stroke', '#090d16');
+      nozzle.setAttribute('stroke-width', '4');
+
+      svg.appendChild(body);
+      svg.appendChild(shoulder);
+      svg.appendChild(nozzle);
+      return svg;
+    }
+
+    // 3D Volumetric Star (Gold for common, Ruby for jackpot)
+    const starOuter = document.createElementNS(ns, 'polygon');
+    starOuter.setAttribute('points', '60,6 75,38 110,43 85,68 91,103 60,86 29,103 35,68 10,43 45,38');
+    starOuter.setAttribute('fill', tier === 'jackpot' ? '#ef4444' : '#fbbf24');
+    starOuter.setAttribute('stroke', '#090d16');
+    starOuter.setAttribute('stroke-width', '6');
+    starOuter.setAttribute('stroke-linejoin', 'round');
+
+    const starHighlight = document.createElementNS(ns, 'polygon');
+    starHighlight.setAttribute('points', '60,16 70,40 94,44 76,62 80,86 60,75 40,86 44,62 26,44 50,40');
+    starHighlight.setAttribute('fill', tier === 'jackpot' ? '#fca5a5' : '#fef08a');
+    starHighlight.setAttribute('opacity', '0.7');
+
+    svg.appendChild(starOuter);
+    svg.appendChild(starHighlight);
+    return svg;
+  }
+
+  /**
+   * Spawn a fixed-lane 3D rail item (x1.20..x5.00 or 💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! Mystery Box).
    */
   function spawnTrackItem(options = {}) {
     if (!trackItemsLayerEl || typeof document.createElement !== 'function') {
       return null;
     }
     const nowMs = Date.now();
+    const hasUpperCoin =
+      latestRadarScan && typeof latestRadarScan.upperCoinLane === 'number' && latestRadarScan.upperCoinLane >= 0;
+
+    // Fix lane at spawn time; never jump lanes mid-flight
     const lane =
       typeof options.lane === 'number' && options.lane >= 0 && options.lane <= 2
         ? options.lane
-        : Math.floor(Math.random() * 3);
+        : hasUpperCoin
+          ? latestRadarScan.upperCoinLane
+          : Math.floor(Math.random() * 3);
+
+    const anchorXPercent =
+      hasUpperCoin && latestRadarScan.upperCoinLane === lane ? latestRadarScan.upperCoinXPercent : null;
 
     let kind = options.kind;
     if (!kind) {
@@ -657,23 +769,29 @@
     setAttrSafe(itemEl, 'data-lane', lane);
     setAttrSafe(itemEl, 'data-kind', kind);
 
-    const tokenEl = document.createElement('div');
-    tokenEl.className = 'ss-track-token';
+    const spriteWrapEl = document.createElement('div');
+    spriteWrapEl.className = 'ss-sprite-wrap';
+
+    const svgSprite = buildSybo3DSpriteSvg(kind, tier);
+    if (svgSprite) {
+      spriteWrapEl.appendChild(svgSprite);
+    }
+
     const labelEl = document.createElement('span');
     labelEl.className = 'ss-track-token-label';
     if (kind === 'cashout') {
-      labelEl.textContent = '💰 ЗАБРАТЬ!';
+      labelEl.textContent = 'ЗАБРАТЬ!';
     } else if (kind === 'exit') {
-      labelEl.textContent = '🚪 ВЫЙТИ!';
+      labelEl.textContent = 'ВЫЙТИ!';
     } else {
       labelEl.textContent = `x${value.toFixed(2)}`;
     }
-    tokenEl.appendChild(labelEl);
+    spriteWrapEl.appendChild(labelEl);
 
     const shadowEl = document.createElement('div');
     shadowEl.className = 'ss-track-shadow';
 
-    itemEl.appendChild(tokenEl);
+    itemEl.appendChild(spriteWrapEl);
     itemEl.appendChild(shadowEl);
 
     if (kind === 'cashout' || kind === 'exit') {
@@ -684,9 +802,10 @@
     }
 
     const laneGeo = LANE_GEOMETRY[lane];
+    const initialLeft = anchorXPercent !== null ? anchorXPercent : laneGeo.startLeft;
     if (itemEl.style) {
       itemEl.style.top = '38%';
-      itemEl.style.left = `${laneGeo.startLeft}%`;
+      itemEl.style.left = `${initialLeft}%`;
       itemEl.style.transform = 'translate(-50%, -50%) scale(0.28)';
     }
 
@@ -698,11 +817,12 @@
       lane,
       value,
       tier,
+      anchorXPercent,
       spawnedAtMs: typeof options.spawnedAtMs === 'number' ? options.spawnedAtMs : nowMs,
       progress: 0,
       prevProgress: 0,
       topPercent: 38,
-      leftPercent: laneGeo.startLeft,
+      leftPercent: initialLeft,
       scale: 0.28,
       resolved: false,
       collected: false,
@@ -760,11 +880,10 @@
   }
 
   /**
-   * 60 FPS perspective rail interpolation (top: 38% -> 77%, scale 0.28 -> 1.12 over 1250ms)
-   * + predictive 500ms-before-arrival bot steering onto target lane.
+   * 60 FPS motion-locked rail interpolation with smooth lerp (no horizontal snapping).
    */
   function updateTrackItems(nowMs = Date.now()) {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return;
     }
 
@@ -774,10 +893,16 @@
       const laneGeo = LANE_GEOMETRY[item.lane] || LANE_GEOMETRY[1];
       const topPercent = 38 + (77 - 38) * progress;
       const baseLeft = laneGeo.startLeft + (laneGeo.endLeft - laneGeo.startLeft) * progress;
-      const leftPercent =
-        latestRadarScan && latestRadarScan.coinLane === item.lane && latestRadarScan.coinXPercent > 0
-          ? Number((baseLeft * 0.45 + latestRadarScan.coinXPercent * 0.55).toFixed(2))
-          : baseLeft;
+
+      let targetLeft = baseLeft;
+      if (latestRadarScan && latestRadarScan.coinLane === item.lane && latestRadarScan.coinXPercent > 0) {
+        targetLeft = baseLeft * 0.55 + latestRadarScan.coinXPercent * 0.45;
+      } else if (item.anchorXPercent !== null) {
+        targetLeft = item.anchorXPercent + (laneGeo.endLeft - item.anchorXPercent) * progress;
+      }
+
+      // Smooth lerp eliminates any sudden horizontal jumps
+      const leftPercent = Number((item.leftPercent + (targetLeft - item.leftPercent) * 0.22).toFixed(2));
       const scale = 0.28 + (1.12 - 0.28) * progress;
 
       item.prevProgress = item.progress;
@@ -792,7 +917,7 @@
         item.el.style.transform = `translate(-50%, -50%) scale(${scale.toFixed(3)})`;
       }
 
-      // Predictive bot steering ~500ms before arrival (remainingMs <= 550ms -> progress >= 0.56)
+      // Predictive bot steering ~500ms before arrival
       if (
         slotState.autoPlayEnabled &&
         !item.resolved &&
@@ -846,10 +971,9 @@
   }
 
   function checkExplicitAutoCashout(nowMs = Date.now()) {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return false;
     }
-    // Only user-enabled АВТО-ВЫВОД on distance growth interrupts run; pickups NEVER interrupt!
     if (slotState.autoCashoutEnabled && computeTimeMultiplier(nowMs) >= slotState.autoCashoutMult) {
       cashOutRun();
       return true;
@@ -858,7 +982,7 @@
   }
 
   function updateRunTick(nowMs = Date.now()) {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return;
     }
     currentMultiplier = computeCurrentMultiplier(nowMs);
@@ -1530,6 +1654,9 @@
     setBetArmedAttr(true);
     playerLane = 1;
     latestRadarScan = null;
+    unityWorldMoving = true;
+    pausedStartedAtMs = 0;
+    pausedTotalMs = 0;
     runStartMs = Date.now();
     runBonusMultiplier = 0;
     runLiveCredited = 0;
@@ -1779,10 +1906,25 @@
    */
   function handleRadarForBot(scan, nowMs = Date.now()) {
     latestRadarScan = scan;
-    if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED || !scan) {
+    if (!unityWorldMoving && scan && scan.motionActive) {
+      unityWorldMoving = true;
+      if (pausedStartedAtMs > 0) {
+        const pauseDelta = Math.max(0, nowMs - pausedStartedAtMs);
+        pausedTotalMs += pauseDelta;
+        for (const item of activeTrackItems) {
+          item.spawnedAtMs += pauseDelta;
+        }
+        pausedStartedAtMs = 0;
+      }
+      if (currentPipelineState === STATES.RUNNING_UNMASKED) {
+        setDisplaySafe(trackItemsLayerEl, 'block');
+      }
+    }
+
+    if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED || !scan || !unityWorldMoving) {
       return false;
     }
-    if (nowMs - lastRadarSteerMs < 160) {
+    if (nowMs - lastRadarSteerMs < 100) {
       return false;
     }
 
@@ -1827,6 +1969,17 @@
     return false;
   }
 
+  function handleUnityPausedOrModal(nowMs = Date.now()) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+      return;
+    }
+    if (unityWorldMoving) {
+      unityWorldMoving = false;
+      pausedStartedAtMs = nowMs;
+    }
+    setDisplaySafe(trackItemsLayerEl, 'none');
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source && event.source !== window) {
       return;
@@ -1838,8 +1991,15 @@
 
     const { type, ts } = data;
 
+    if (type === 'UNITY_PAUSED_OR_MODAL') {
+      handleUnityPausedOrModal(ts || Date.now());
+      return;
+    }
+
     if (type === 'REAL_INGAME_COIN_PICKUP') {
-      handleRealCoinPickup(ts || Date.now());
+      if (unityWorldMoving) {
+        handleRealCoinPickup(ts || Date.now());
+      }
       return;
     }
 
@@ -1932,6 +2092,7 @@
     }
   });
 
+  handleGlobalKeyDown.__ssAllowSpaceInUI = true;
   window.addEventListener('keydown', handleGlobalKeyDown, true);
 
   setBetArmedAttr(false);
@@ -1957,6 +2118,7 @@
     getTotalRunWin: () => computeTotalRunWin(Date.now()),
     getActiveTrackItems: () => [...activeTrackItems],
     getLatestRadarScan: () => latestRadarScan,
+    isMotionPaused: () => !unityWorldMoving,
     spawnTrackItem,
     onMultiplierPickedUp,
     triggerInGameCashout,

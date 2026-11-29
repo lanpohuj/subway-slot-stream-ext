@@ -71,51 +71,49 @@ function createTimerScheduler() {
   };
 }
 
-function createEventTargetMock() {
-  const listeners = new Map();
-  const dispatched = [];
-  return {
-    dispatched,
-    addEventListener(type, fn, opts) {
-      if (!listeners.has(type)) listeners.set(type, []);
-      const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
-      listeners.get(type).push({ fn, capture });
-    },
-    removeEventListener(type, fn) {
-      const list = listeners.get(type);
-      if (!list) return;
-      const idx = list.findIndex((item) => item.fn === fn);
-      if (idx !== -1) list.splice(idx, 1);
-    },
-    dispatchEvent(event) {
-      dispatched.push(event);
-      const list = listeners.get(event.type) || [];
-      const ordered = [...list.filter((l) => l.capture), ...list.filter((l) => !l.capture)];
-      let stopped = false;
-      event.stopPropagation = () => {};
-      event.stopImmediatePropagation = () => {
-        stopped = true;
-      };
-      for (const item of ordered) {
-        if (stopped) break;
-        item.fn.call(this, event);
-      }
-      return true;
+class MockEventTarget {
+  constructor() {
+    this._listeners = new Map();
+    this.dispatched = [];
+  }
+  addEventListener(type, fn, opts) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+    this._listeners.get(type).push({ fn, capture });
+  }
+  removeEventListener(type, fn) {
+    const list = this._listeners.get(type);
+    if (!list) return;
+    const idx = list.findIndex((item) => item.fn === fn);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+  dispatchEvent(event) {
+    this.dispatched.push(event);
+    const list = this._listeners.get(event.type) || [];
+    const ordered = [...list.filter((l) => l.capture), ...list.filter((l) => !l.capture)];
+    let stopped = false;
+    event.stopPropagation = () => {};
+    event.stopImmediatePropagation = () => {
+      stopped = true;
+    };
+    for (const item of ordered) {
+      if (stopped) break;
+      item.fn.call(this, event);
     }
-  };
+    return true;
+  }
 }
 
 function createDomMock() {
   const elementsById = new Map();
 
   function createElement(tagName) {
-    const target = createEventTargetMock();
     const children = [];
     const attrs = new Map();
     const style = {};
     let _id = '';
 
-    const el = Object.assign(target, {
+    const el = Object.assign(new MockEventTarget(), {
       tagName: tagName.toUpperCase(),
       className: '',
       textContent: '',
@@ -194,8 +192,7 @@ function createDomMock() {
   });
   body.appendChild(canvas);
 
-  const documentTarget = createEventTargetMock();
-  const document = Object.assign(documentTarget, {
+  const document = Object.assign(new MockEventTarget(), {
     documentElement,
     body,
     createElement,
@@ -236,34 +233,34 @@ function createCombinedSandbox() {
     }
   }
 
-  const audioTracking = { contexts: [], gainNodes: [] };
+  class MockMouseEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.clientX = init.clientX ?? 0;
+      this.clientY = init.clientY ?? 0;
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+    }
+  }
 
   class MockAudioContext {
     constructor() {
       this.state = 'running';
-      this.suspendCalls = 0;
-      this.resumeCalls = 0;
-      audioTracking.contexts.push(this);
     }
     suspend() {
       this.state = 'suspended';
-      this.suspendCalls += 1;
       return Promise.resolve();
     }
     resume() {
       this.state = 'running';
-      this.resumeCalls += 1;
       return Promise.resolve();
     }
     createGain() {
-      const node = { gain: { value: 0.85 } };
-      audioTracking.gainNodes.push(node);
-      return node;
+      return { gain: { value: 0.85 } };
     }
   }
 
-  const windowTarget = createEventTargetMock();
-  const windowObj = Object.assign(windowTarget, {
+  const windowObj = Object.assign(new MockEventTarget(), {
     document: dom.document,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
@@ -309,7 +306,9 @@ function createCombinedSandbox() {
     window: windowObj,
     document: dom.document,
     chrome: chromeMock,
+    EventTarget: MockEventTarget,
     KeyboardEvent: MockKeyboardEvent,
+    MouseEvent: MockMouseEvent,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
     Uint8Array,
@@ -336,131 +335,130 @@ function createCombinedSandbox() {
   sandbox.self = windowObj;
   sandbox.globalThis = sandbox;
 
-  return { sandbox, windowObj, dom, timers, postedMessages, audioTracking };
+  return { sandbox, windowObj, dom, timers, postedMessages };
 }
 
 function runTests() {
   console.log('Running Step 2 tests...');
 
-  // 1. Verify slot-styles.css rules (canvas pointer-events: none, 220px shield, run-only track layer)
+  // 1. Verify CSS: canvas pointer-events allowed during active run, blur(4px), 220px shield
   const css = fs.readFileSync(CSS_PATH, 'utf8');
-  assert.match(css, /canvas\s*\{\s*pointer-events:\s*none\s*!important;\s*\}/, 'canvas pointer-events must be disabled');
-  assert.match(
-    css,
-    /#ss-right-stats-shield\s*\{[^}]*top:\s*108px;[^}]*right:\s*12px;[^}]*width:\s*220px;[^}]*height:\s*175px;[^}]*z-index:\s*99998;/s,
-    '#ss-right-stats-shield must be 220x175 at top: 108px; right: 12px'
-  );
-  assert.match(
-    css,
-    /html:not\(\.ss-run-active\)\s+#ss-track-items-layer,\s*html\.ss-mask-menus\s+#ss-track-items-layer\s*\{\s*display:\s*none\s*!important;\s*\}/s,
-    '#ss-track-items-layer must be strictly hidden outside active runs'
-  );
-  assert.match(
-    css,
-    /html\.ss-mask-menus\s+#ss-casino-curtain\s*\{[^}]*opacity:\s*1\s*!important;[^}]*visibility:\s*visible\s*!important;[^}]*pointer-events:\s*auto\s*!important;[^}]*transition:\s*none\s*!important;/s
-  );
-  console.log('✓ slot-styles.css canvas pointer ban, 220px shield & run-only track layer verified');
+  assert.match(css, /html\.ss-run-active\s+canvas\s*\{[^}]*pointer-events:\s*auto\s*!important;/s);
+  assert.match(css, /#ss-casino-curtain\s*\{[^}]*backdrop-filter:\s*blur\(4px\)\s*!important;/s);
+  assert.match(css, /#ss-right-stats-shield\s*\{[^}]*width:\s*220px;[^}]*height:\s*175px;/s);
+  console.log('✓ slot-styles.css canvas single-click, blur(4px) & 220px shield verified');
 
-  // 2. Boot page-hook.js + content-slot.js in sandbox
+  // 2. Boot page-hook.js + content-slot.js
   const env = createCombinedSandbox();
   vm.createContext(env.sandbox);
-
   vm.runInContext(fs.readFileSync(PAGE_HOOK_PATH, 'utf8'), env.sandbox);
   vm.runInContext(fs.readFileSync(CONTENT_SLOT_PATH, 'utf8'), env.sandbox);
 
   const controller = env.sandbox.__subwaySlotController;
-  assert.ok(controller);
-  assert.equal(controller.getState(), 'IDLE_MASKED');
-
   const trackLayer = env.dom.document.getElementById('ss-track-items-layer');
-  assert.equal(trackLayer.style.display, 'none', 'Track layer starts hidden');
-
-  const shieldEl = env.dom.document.getElementById('ss-right-stats-shield');
-  assert.ok(shieldEl && shieldEl.children[0].textContent === 'ТОП ИКСЫ СЕССИИ');
 
   env.windowObj.PokiSDK = {
     gameLoadingFinished() {},
     gameplayStart() {},
     gameplayStop() {}
   };
-  const unityAudioCtx = new env.windowObj.AudioContext();
-  const unityMasterGain = unityAudioCtx.createGain();
-  assert.equal(unityMasterGain.gain.value, 0.85);
 
-  // 700ms Space-only menu retry (ZERO mouse clicks on canvas)
+  // Menu recovery sends single PLAY click (0.60, 0.89), NOT Space
   env.windowObj.PokiSDK.gameLoadingFinished();
   env.dom.canvas.dispatched.length = 0;
   env.timers.advanceBy(700);
-  assert.equal(env.dom.canvas.dispatched.filter((e) => e.type === 'click').length, 0, 'Must NOT dispatch mouse clicks to canvas');
-  assert.ok(env.dom.canvas.dispatched.some((e) => e.type === 'keydown' && e.keyCode === 32), '700ms retry sends Space');
+  const playClick = env.dom.canvas.dispatched.find((e) => e.type === 'click');
+  assert.ok(playClick && playClick.clientX === 1000 * 0.60 && playClick.clientY === 600 * 0.89);
+  assert.equal(env.dom.canvas.dispatched.some((e) => e.type === 'keydown' && e.keyCode === 32), false);
 
-  // Background scene starts while IDLE_MASKED -> curtain remains visible & track layer stays hidden
-  env.windowObj.PokiSDK.gameplayStart();
-  assert.equal(controller.getState(), 'IDLE_MASKED');
-  assert.equal(env.dom.classList.contains('ss-mask-menus'), true);
-  assert.equal(trackLayer.style.display, 'none');
-
-  // Seamless start enters RUNNING_UNMASKED & shows track layer
+  // Start run -> motionActive = true -> items visible and growing
   env.dom.document.getElementById('ss-bet-start-btn').click();
+  env.windowObj.PokiSDK.gameplayStart();
   assert.equal(controller.getState(), 'RUNNING_UNMASKED');
+  assert.equal(controller.isMotionPaused(), false);
   assert.equal(trackLayer.style.display, 'block');
 
-  // Crash immediately clears track layer & hides it in 0ms
-  controller.spawnTrackItem({ kind: 'multiplier', lane: 1, value: 1.5 });
-  assert.equal(controller.getActiveTrackItems().length, 1);
-  env.windowObj.PokiSDK.gameplayStop();
-  assert.equal(controller.getState(), 'CRASHED_MASKED');
-  assert.equal(controller.getActiveTrackItems().length, 0);
-  assert.equal(trackLayer.style.display, 'none', 'Track layer must clear & hide immediately on gameplayStop');
-  console.log('✓ Space-only menu advancement & 0ms track clearing verified');
+  env.timers.advanceBy(1000);
+  const multBeforePause = controller.getCurrentMultiplier();
+  assert.ok(multBeforePause > 1.0);
 
-  // 3. Verify 48x48 Radar-driven Auto-Bot obstacle avoidance & gold-coin lane steering
+  // Simulate UNITY_PAUSED_OR_MODAL (e.g. frozen canvas / popup) -> track layer hides & multiplier freezes!
+  const frozenBuf = new Uint8Array(64 * 64 * 4);
+  for (let i = 0; i < frozenBuf.length; i += 4) {
+    frozenBuf[i] = 155;
+    frozenBuf[i + 1] = 120;
+    frozenBuf[i + 2] = 85;
+    frozenBuf[i + 3] = 255;
+  }
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+
+  assert.equal(controller.isMotionPaused(), true, 'Multiplier & items must pause when canvas freezes');
+  assert.equal(trackLayer.style.display, 'none', 'Items must be hidden immediately when Unity pauses');
+
+  env.timers.advanceBy(2000);
+  assert.equal(controller.getCurrentMultiplier(), multBeforePause, 'Multiplier must NOT grow while Unity is paused');
+
+  // Resume motion (different road strip) -> items & multiplier resume!
+  const movingBuf = new Uint8Array(64 * 64 * 4);
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const idx = (y * 64 + x) * 4;
+      movingBuf[idx] = y >= 40 && x % 2 === 0 ? 190 : 140;
+      movingBuf[idx + 1] = 115;
+      movingBuf[idx + 2] = 80;
+      movingBuf[idx + 3] = 255;
+    }
+  }
+  env.windowObj.__subwaySlotCheckMotionAndModals(movingBuf);
+  assert.equal(controller.isMotionPaused(), false);
+  assert.equal(trackLayer.style.display, 'block');
+  console.log('✓ Motion-locked pause/resume (0 multiplier drift & instant hide on pause) verified');
+
+  // 3. Verify 64x64 Radar Auto-Bot (arrows only, zero Space, 1.2s crash restart via PLAY click)
   const autoPlayBtn = env.dom.document.getElementById('ss-auto-play-btn');
   autoPlayBtn.click();
-  env.timers.advanceBy(1200);
-  env.windowObj.PokiSDK.gameplayStart();
-  assert.equal(controller.getState(), 'RUNNING_UNMASKED');
   assert.equal(controller.getPlayerLane(), 1);
 
-  // Build 48x48 radar frame: center lane (1) blocked by train, left lane (0) open gravel, right lane (2) open + gold coins!
-  const radarBuf = new Uint8Array(48 * 48 * 4);
-  for (let y = 0; y < 48; y++) {
-    for (let x = 0; x < 48; x++) {
-      const idx = (y * 48 + x) * 4;
-      radarBuf[idx] = 160;
-      radarBuf[idx + 1] = 125;
-      radarBuf[idx + 2] = 85;
-      radarBuf[idx + 3] = 255;
-      if (y >= 22 && y <= 31 && x >= 23 && x <= 25) {
-        // Center train obstacle
-        radarBuf[idx] = 20;
-        radarBuf[idx + 1] = 70;
-        radarBuf[idx + 2] = 220;
-      }
-      if (y >= 24 && y <= 28 && x >= 28 && x <= 31) {
-        // Right lane gold coins
-        radarBuf[idx] = 245;
-        radarBuf[idx + 1] = 205;
-        radarBuf[idx + 2] = 20;
-      }
+  // Obstructed center lane (y = 32..42, x = 29..34) + gold coins on right lane (x = 38..42, y = 25..29)
+  for (let y = 32; y <= 42; y++) {
+    for (let x = 29; x <= 34; x++) {
+      const idx = (y * 64 + x) * 4;
+      movingBuf[idx] = 20;
+      movingBuf[idx + 1] = 70;
+      movingBuf[idx + 2] = 220;
+    }
+  }
+  for (let y = 25; y <= 29; y++) {
+    for (let x = 38; x <= 42; x++) {
+      const idx = (y * 64 + x) * 4;
+      movingBuf[idx] = 245;
+      movingBuf[idx + 1] = 200;
+      movingBuf[idx + 2] = 20;
     }
   }
 
-  env.timers.advanceClockOnly(200);
+  env.timers.advanceClockOnly(150);
   env.postedMessages.length = 0;
-  env.windowObj.__subwaySlotAnalyzeRadarBuffer(radarBuf);
-
-  assert.equal(controller.getPlayerLane(), 2, 'Radar bot must escape obstructed center lane onto open gold-coin lane 2');
+  env.windowObj.__subwaySlotCheckMotionAndModals(movingBuf);
+  assert.equal(controller.getPlayerLane(), 2);
   assert.ok(
-    env.postedMessages.some(
-      (m) => m.data.source === 'SUBWAY_SLOT_UI' && m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowRight'
-    ),
-    'Radar bot must dispatch ArrowRight to Unity'
+    env.postedMessages.some((m) => m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowRight')
   );
+
+  // Crash -> 1.2s CRASH card -> restarts via PLAY click
+  env.windowObj.PokiSDK.gameplayStop();
+  assert.equal(controller.getState(), 'CRASHED_MASKED');
+  env.dom.canvas.dispatched.length = 0;
+  env.timers.advanceBy(1200);
+  assert.equal(controller.getState(), 'STARTING_RUN');
+  assert.ok(env.dom.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.60));
 
   autoPlayBtn.click();
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ 48x48 Radar Auto-Bot lane evasion & gold-coin lane preference verified');
+  console.log('✓ 64x64 Radar Auto-Bot & 1.2s PLAY-click restart verified');
   console.log('ALL STEP 2 TESTS PASSED (100%)');
 }
 

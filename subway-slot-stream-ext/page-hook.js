@@ -12,6 +12,40 @@
   const AUDIO_PATCHED_SYMBOL = Symbol('SUBWAY_SLOT_AUDIO_PATCHED');
   const WEBGL_ATTR_SYMBOL = Symbol('SUBWAY_SLOT_WEBGL_ATTR');
 
+  // By default Space in Unity is ALWAYS blocked to prevent "Need Hoverboards?"
+  window.__ssBlockUnitySpace = true;
+  window.__ssIsActuallyRunning = false;
+
+  // Hook EventTarget.prototype.addEventListener at the very top (document_start)
+  // to intercept Unity / Emscripten internal keyboard listeners.
+  if (typeof EventTarget !== 'undefined' && EventTarget.prototype && typeof EventTarget.prototype.addEventListener === 'function') {
+    const origAddEventListener = EventTarget.prototype.addEventListener;
+    if (!origAddEventListener[HOOKED_SYMBOL]) {
+      const hookedAddEventListener = function (type, listener, options) {
+        if (
+          (type === 'keydown' || type === 'keypress' || type === 'keyup') &&
+          typeof listener === 'function' &&
+          !listener.__ssAllowSpaceInUI
+        ) {
+          const wrappedListener = function (e) {
+            if (e && (e.code === 'Space' || e.keyCode === 32 || e.which === 32 || e.key === ' ')) {
+              if (window.__ssBlockUnitySpace !== false) {
+                if (typeof e.preventDefault === 'function') e.preventDefault();
+                if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+                return false;
+              }
+            }
+            return listener.apply(this, arguments);
+          };
+          return origAddEventListener.call(this, type, wrappedListener, options);
+        }
+        return origAddEventListener.call(this, type, listener, options);
+      };
+      hookedAddEventListener[HOOKED_SYMBOL] = true;
+      EventTarget.prototype.addEventListener = hookedAddEventListener;
+    }
+  }
+
   const trackedAudioContexts = new Set();
   const trackedGainNodes = new Set();
   const savedGainValues = new WeakMap();
@@ -22,13 +56,15 @@
   let radarTimer = null;
   let radarCanvas = null;
   let radarCtx = null;
-  let lastOverlayEmitMs = 0;
+  let prevRoadFrame = null;
+  let frozenMs = 0;
   let lastCoinEmitMs = 0;
+  let lastCanvasDownMs = 0;
 
-  const RADAR_LANE_X = [
-    { lane: 0, xMin: 17, xMax: 20 },
-    { lane: 1, xMin: 23, xMax: 25 },
-    { lane: 2, xMin: 28, xMax: 31 }
+  const RADAR_LANE_X_64 = [
+    { lane: 0, xMin: 20, xMax: 26 },
+    { lane: 1, xMin: 29, xMax: 34 },
+    { lane: 2, xMin: 37, xMax: 43 }
   ];
 
   function emitMainMessage(type, extra = {}) {
@@ -119,67 +155,43 @@
   }
 
   /**
-   * Block ALL pointer/mouse/touch clicks targeting <canvas> in capture phase
-   * so Unity NEVER opens "Single Use (Boosts)" or triggers double-tap hoverboard.
+   * Allow single mouse clicks on <canvas>, but block dblclick and rapid (< 400ms)
+   * repeat clicks during active runs so Unity NEVER triggers double-tap Hoverboard.
    */
-  function installCanvasPointerBlocker() {
-    const pointerHandler = (e) => {
+  function installCanvasDoubleClickGuard() {
+    const dblHandler = (e) => {
       const target = e && e.target;
       const tag = target && target.tagName ? String(target.tagName).toUpperCase() : '';
-      if (tag !== 'CANVAS') {
-        return;
-      }
-      if (typeof e.preventDefault === 'function') {
-        e.preventDefault();
-      }
-      if (typeof e.stopPropagation === 'function') {
-        e.stopPropagation();
-      }
-      if (typeof e.stopImmediatePropagation === 'function') {
-        e.stopImmediatePropagation();
-      }
+      if (tag !== 'CANVAS') return;
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
       return false;
     };
 
-    const blockedEvents = ['mousedown', 'mouseup', 'click', 'dblclick', 'pointerdown', 'touchstart'];
-    for (const target of [window, document]) {
-      if (target && typeof target.addEventListener === 'function') {
-        for (const evtType of blockedEvents) {
-          target.addEventListener(evtType, pointerHandler, true);
-        }
-      }
-    }
-  }
-
-  /**
-   * Block Space in capture phase during active runs so Unity NEVER opens "Need Hoverboards?".
-   */
-  function isSpaceKeyEvent(e) {
-    return Boolean(e && (e.code === 'Space' || e.key === ' ' || e.keyCode === 32 || e.which === 32));
-  }
-
-  function installSpaceBlocker() {
-    const handler = (e) => {
-      if (!isRunning || !isSpaceKeyEvent(e)) {
+    const rapidClickHandler = (e) => {
+      if (!isRunning || (e && e.__ssSynthetic)) {
         return;
       }
-      if (typeof e.preventDefault === 'function') {
-        e.preventDefault();
+      const target = e && e.target;
+      const tag = target && target.tagName ? String(target.tagName).toUpperCase() : '';
+      if (tag !== 'CANVAS') return;
+
+      const now = Date.now();
+      if (now - lastCanvasDownMs < 400) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        return false;
       }
-      if (typeof e.stopPropagation === 'function') {
-        e.stopPropagation();
-      }
-      if (typeof e.stopImmediatePropagation === 'function') {
-        e.stopImmediatePropagation();
-      }
-      return false;
+      lastCanvasDownMs = now;
     };
 
     for (const target of [window, document]) {
       if (target && typeof target.addEventListener === 'function') {
-        for (const evtType of ['keydown', 'keypress', 'keyup']) {
-          target.addEventListener(evtType, handler, true);
-        }
+        target.addEventListener('dblclick', dblHandler, true);
+        target.addEventListener('mousedown', rapidClickHandler, true);
+        target.addEventListener('pointerdown', rapidClickHandler, true);
       }
     }
   }
@@ -305,10 +317,6 @@
     }
   }
 
-  /**
-   * Hook AudioBufferSourceNode.prototype.start to detect real Unity coin pickup SFX
-   * (0.04s < duration < 0.65s) with 450ms anti-spam throttling.
-   */
   function installWebAudioCoinHook() {
     const SourceCtor = window.AudioBufferSourceNode;
     const proto = SourceCtor && SourceCtor.prototype;
@@ -320,7 +328,7 @@
     const wrappedStart = function (...args) {
       try {
         const dur = this && this.buffer ? Number(this.buffer.duration) : 0;
-        if (isRunning && dur > 0.04 && dur < 0.65) {
+        if (isRunning && window.__ssIsActuallyRunning && dur > 0.04 && dur < 0.65) {
           const now = Date.now();
           if (now - lastCoinEmitMs >= 450) {
             lastCoinEmitMs = now;
@@ -328,7 +336,7 @@
           }
         }
       } catch (_) {
-        // Ignore audio hook inspection errors
+        // Ignore
       }
       return origStart.apply(this, args);
     };
@@ -336,13 +344,10 @@
     try {
       proto.start = wrappedStart;
     } catch (_) {
-      // Ignore if non-writable
+      // Ignore
     }
   }
 
-  /**
-   * Ensure WebGL buffer stays readable by 2D drawImage(canvas, 0, 0, 48, 48) with zero GPU stalls.
-   */
   function installWebGLPreservePatch() {
     const CanvasProto = window.HTMLCanvasElement && window.HTMLCanvasElement.prototype;
     if (!CanvasProto || typeof CanvasProto.getContext !== 'function' || CanvasProto.getContext[WEBGL_ATTR_SYMBOL]) {
@@ -373,179 +378,48 @@
     return document.querySelector('#canvas, #unity-canvas, canvas');
   }
 
-  function ensureRadarContext() {
-    if (radarCtx) {
-      return radarCtx;
-    }
-    if (typeof document.createElement !== 'function') {
-      return null;
-    }
-    radarCanvas = document.createElement('canvas');
-    radarCanvas.width = 48;
-    radarCanvas.height = 48;
-    if (typeof radarCanvas.getContext === 'function') {
-      radarCtx = radarCanvas.getContext('2d', { willReadFrequently: true });
-    }
-    return radarCtx;
-  }
-
-  /**
-   * 48x48 Offscreen 2D Radar (~0.05ms):
-   * - Detects real gold coins (R > 220, G > 175, B < 60) at y = 23..30 (48%..62%)
-   * - Classifies left/center/right lanes (y = 22..31) as open gravel vs train/barrier
-   * - Detects sudden white/blue menu boxes in center and triggers 0ms recovery
-   */
-  function analyzeRadarBuffer(rgbaData) {
-    if (!rgbaData || rgbaData.length < 48 * 48 * 4) {
-      return null;
-    }
-
-    const laneStats = RADAR_LANE_X.map((cfg) => ({
-      lane: cfg.lane,
-      xMin: cfg.xMin,
-      xMax: cfg.xMax,
-      total: 0,
-      gravel: 0,
-      obstacle: 0,
-      lowObstacle: 0,
-      highObstacle: 0,
-      goldCount: 0,
-      goldXSum: 0
-    }));
-
-    for (let y = 22; y <= 31; y++) {
-      for (const ls of laneStats) {
-        for (let x = ls.xMin; x <= ls.xMax; x++) {
-          const idx = (y * 48 + x) * 4;
-          const r = rgbaData[idx];
-          const g = rgbaData[idx + 1];
-          const b = rgbaData[idx + 2];
-
-          ls.total += 1;
-
-          const isGold = r > 220 && g > 175 && b < 60;
-          if (isGold && y >= 23 && y <= 30) {
-            ls.goldCount += 1;
-            ls.goldXSum += x;
-            continue;
-          }
-
-          const isGravel = r >= 130 && r <= 195 && g >= 95 && g <= 155 && b >= 60 && b <= 120;
-          if (isGravel) {
-            ls.gravel += 1;
-            continue;
-          }
-
-          const isDark = r < 85 && g < 85 && b < 85;
-          const isSaturated = Math.max(r, g, b) - Math.min(r, g, b) > 55;
-          if (isDark || isSaturated) {
-            ls.obstacle += 1;
-            if (y >= 27) {
-              ls.lowObstacle += 1;
-            } else {
-              ls.highObstacle += 1;
-            }
-          }
-        }
-      }
-    }
-
-    const obstacles = [false, false, false];
-    const lanesOpen = [true, true, true];
-    let coinLane = -1;
-    let coinXPercent = 50;
-    let bestGold = 0;
-
-    for (const ls of laneStats) {
-      if (ls.goldCount >= 2 && ls.goldCount > bestGold) {
-        bestGold = ls.goldCount;
-        coinLane = ls.lane;
-        coinXPercent = Number((((ls.goldXSum / ls.goldCount) + 0.5) / 48 * 100).toFixed(2));
-      }
-      if (ls.total > 0 && ls.obstacle / ls.total >= 0.35) {
-        obstacles[ls.lane] = true;
-        lanesOpen[ls.lane] = false;
-      }
-    }
-
-    let centerObstacleType = 'none';
-    if (obstacles[1]) {
-      const cStat = laneStats[1];
-      centerObstacleType = cStat.lowObstacle > cStat.highObstacle * 1.4 ? 'low' : 'high';
-    }
-
-    // Center menu rectangle guard (x = 16..31, y = 14..32)
-    let menuTotal = 0;
-    let menuLightOrBlue = 0;
-    for (let y = 14; y <= 32; y++) {
-      for (let x = 16; x <= 31; x++) {
-        const idx = (y * 48 + x) * 4;
-        const r = rgbaData[idx];
-        const g = rgbaData[idx + 1];
-        const b = rgbaData[idx + 2];
-        menuTotal += 1;
-        const isWhite = r > 215 && g > 215 && b > 215;
-        const isDialogBlue = b > 170 && g > 120 && r < 140;
-        if (isWhite || isDialogBlue) {
-          menuLightOrBlue += 1;
-        }
-      }
-    }
-    const menuDetected = menuTotal > 0 && menuLightOrBlue / menuTotal >= 0.72;
-
-    if (menuDetected) {
-      onMenuOverlayDetected('radar_menu_popup');
-    }
-
-    const result = {
-      lanesOpen,
-      obstacles,
-      centerObstacleType,
-      coinLane,
-      coinXPercent,
-      menuDetected
-    };
-
-    if (isRunning && !menuDetected) {
-      emitMainMessage('RADAR_SCAN', result);
-    }
-
-    return result;
-  }
-
-  function runRadarScan() {
-    const unityCanvas = getGameCanvas();
-    const ctx = ensureRadarContext();
-    if (!unityCanvas || !ctx || typeof ctx.drawImage !== 'function' || typeof ctx.getImageData !== 'function') {
-      return null;
-    }
-    try {
-      ctx.drawImage(unityCanvas, 0, 0, 48, 48);
-      const img = ctx.getImageData(0, 0, 48, 48);
-      return analyzeRadarBuffer(img && img.data);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function stopRadarScanner() {
-    if (radarTimer !== null) {
-      clearInterval(radarTimer);
-      radarTimer = null;
-    }
-  }
-
-  function startRadarScanner() {
-    if (radarTimer !== null) {
+  function dispatchCanvasSingleClick(ratioX, ratioY) {
+    const canvas = getGameCanvas();
+    if (!canvas || typeof canvas.dispatchEvent !== 'function') {
       return;
     }
-    radarTimer = setInterval(() => {
-      if (!isRunning) {
-        stopRadarScanner();
-        return;
-      }
-      runRadarScan();
-    }, 90);
+    const rect =
+      typeof canvas.getBoundingClientRect === 'function'
+        ? canvas.getBoundingClientRect()
+        : { left: 0, top: 0, width: Number(canvas.width) || 0, height: Number(canvas.height) || 0 };
+
+    const width = Number(rect.width) || Number(canvas.width) || 0;
+    const height = Number(rect.height) || Number(canvas.height) || 0;
+    const clientX = (Number(rect.left) || 0) + width * ratioX;
+    const clientY = (Number(rect.top) || 0) + height * ratioY;
+
+    for (const [evtType, buttons] of [
+      ['mousedown', 1],
+      ['mouseup', 0],
+      ['click', 0]
+    ]) {
+      const evt = new MouseEvent(evtType, {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX,
+        clientY,
+        screenX: clientX,
+        screenY: clientY,
+        button: 0,
+        buttons
+      });
+      evt.__ssSynthetic = true;
+      canvas.dispatchEvent(evt);
+    }
+  }
+
+  function clickPlayButton() {
+    dispatchCanvasSingleClick(0.60, 0.89);
+  }
+
+  function clickHoverboardClose() {
+    dispatchCanvasSingleClick(0.358, 0.252);
   }
 
   function createUnityKeyboardEvent(type, { key = ' ', code = 'Space', keyCode = 32 } = {}) {
@@ -589,21 +463,33 @@
   }
 
   /**
-   * Advance menus EXCLUSIVELY with Space (keyCode: 32) when isRunning === false.
-   * ZERO synthetic mouse/pointer clicks on canvas!
+   * Temporarily unlock Space for 20ms ONLY for "New High Score! Press Space to continue",
+   * send ONE Space keydown/keyup, and immediately lock __ssBlockUnitySpace = true again.
    */
-  function sendSpaceToUnity() {
-    if (isRunning) {
-      return;
-    }
-
+  function sendSingleHighScoreSpace() {
     const canvas = getGameCanvas();
+    window.__ssBlockUnitySpace = false;
     dispatchKeyEventToTargets('keydown', { key: ' ', code: 'Space', keyCode: 32 }, canvas);
     setTimeout(() => {
-      if (!isRunning) {
-        dispatchKeyEventToTargets('keyup', { key: ' ', code: 'Space', keyCode: 32 }, getGameCanvas() || canvas);
-      }
+      window.__ssBlockUnitySpace = true;
+    }, 20);
+    setTimeout(() => {
+      dispatchKeyEventToTargets('keyup', { key: ' ', code: 'Space', keyCode: 32 }, getGameCanvas() || canvas);
     }, 60);
+  }
+
+  /**
+   * Launch next run in Unity via single PLAY button click (0.60, 0.89) without Space,
+   * optionally allowing a 20ms Space only if requested for High Score screen.
+   */
+  function advanceUnityMenuWithoutHoverboard({ allowHighScoreSpace = false } = {}) {
+    if (isRunning && window.__ssIsActuallyRunning) {
+      return;
+    }
+    clickPlayButton();
+    if (allowHighScoreSpace) {
+      sendSingleHighScoreSpace();
+    }
   }
 
   function dispatchUnityKey({ key, code, keyCode }) {
@@ -614,6 +500,287 @@
     }, 60);
   }
 
+  function ensureRadarContext() {
+    if (radarCtx) {
+      return radarCtx;
+    }
+    if (typeof document.createElement !== 'function') {
+      return null;
+    }
+    radarCanvas = document.createElement('canvas');
+    radarCanvas.width = 64;
+    radarCanvas.height = 64;
+    if (typeof radarCanvas.getContext === 'function') {
+      radarCtx = radarCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    return radarCtx;
+  }
+
+  /**
+   * 64x64 Motion, Modal & 3-Lane Radar Detector (every 80ms):
+   * 1. Compares road/side strip (y = 40..55) with previous frame: <1.5% diff for >160ms = paused/frozen.
+   * 2. Detects center modal boxes (x = 22..42, y = 16..48):
+   *    - Blue Need Hoverboards? (B > 180, G > 130, R < 90) + red X (0.358, 0.252) -> clicks red X immediately!
+   *    - White/Gray Score or Single Use modal -> clicks PLAY (0.60, 0.89).
+   * 3. Tracks gold coins (R > 225, G > 170, B < 65) at y = 38%..48% (y = 24..31) and obstacles at y = 50%..65% (y = 32..42).
+   */
+  function checkUnityMotionAndModals(rgbaData) {
+    if (!rgbaData || rgbaData.length < 64 * 64 * 4) {
+      return null;
+    }
+
+    // 1. Check 3D world motion on y = 40..55
+    let roadPixels = 0;
+    let changedRoadPixels = 0;
+    const currentRoadSnapshot = new Uint8Array(64 * 16 * 3);
+    let snapIdx = 0;
+
+    for (let y = 40; y <= 55; y++) {
+      for (let x = 0; x < 64; x++) {
+        const idx = (y * 64 + x) * 4;
+        const r = rgbaData[idx];
+        const g = rgbaData[idx + 1];
+        const b = rgbaData[idx + 2];
+
+        currentRoadSnapshot[snapIdx] = r;
+        currentRoadSnapshot[snapIdx + 1] = g;
+        currentRoadSnapshot[snapIdx + 2] = b;
+
+        if (prevRoadFrame) {
+          const diff =
+            Math.abs(r - prevRoadFrame[snapIdx]) +
+            Math.abs(g - prevRoadFrame[snapIdx + 1]) +
+            Math.abs(b - prevRoadFrame[snapIdx + 2]);
+          if (diff > 24) {
+            changedRoadPixels += 1;
+          }
+        }
+        roadPixels += 1;
+        snapIdx += 3;
+      }
+    }
+
+    const hasPrev = Boolean(prevRoadFrame);
+    prevRoadFrame = currentRoadSnapshot;
+    const diffRatio = hasPrev && roadPixels > 0 ? changedRoadPixels / roadPixels : 1;
+
+    if (hasPrev && diffRatio < 0.015) {
+      frozenMs += 80;
+    } else {
+      frozenMs = 0;
+    }
+    const isFrozen = frozenMs > 160;
+
+    // 2. Center modal detection (x = 22..42, y = 16..48)
+    let centerTotal = 0;
+    let blueDialogPixels = 0;
+    let whiteMenuPixels = 0;
+    let orangeHighScorePixels = 0;
+
+    for (let y = 16; y <= 48; y++) {
+      for (let x = 22; x <= 42; x++) {
+        const idx = (y * 64 + x) * 4;
+        const r = rgbaData[idx];
+        const g = rgbaData[idx + 1];
+        const b = rgbaData[idx + 2];
+        centerTotal += 1;
+
+        if (b > 180 && g > 130 && r < 90) {
+          blueDialogPixels += 1;
+        } else if (r > 205 && g > 205 && b > 205) {
+          whiteMenuPixels += 1;
+        } else if (r > 210 && g > 110 && g < 185 && b < 80) {
+          orangeHighScorePixels += 1;
+        }
+      }
+    }
+
+    // Check red X button around (35.8%, 25.2%) -> x = 21..25, y = 14..18
+    let redXDetected = false;
+    for (let y = 14; y <= 18 && !redXDetected; y++) {
+      for (let x = 21; x <= 25; x++) {
+        const idx = (y * 64 + x) * 4;
+        if (rgbaData[idx] > 190 && rgbaData[idx + 1] < 60 && rgbaData[idx + 2] < 60) {
+          redXDetected = true;
+          break;
+        }
+      }
+    }
+
+    const isBlueHoverboardModal = centerTotal > 0 && blueDialogPixels / centerTotal >= 0.35;
+    const isGenericMenuModal = centerTotal > 0 && whiteMenuPixels / centerTotal >= 0.45;
+    const isHighScoreModal = centerTotal > 0 && orangeHighScorePixels / centerTotal >= 0.45;
+    const modalVisible = isBlueHoverboardModal || isGenericMenuModal || isHighScoreModal;
+
+    if (isBlueHoverboardModal || (redXDetected && isFrozen)) {
+      clickHoverboardClose();
+    } else if (isHighScoreModal) {
+      sendSingleHighScoreSpace();
+    } else if (isGenericMenuModal) {
+      clickPlayButton();
+    }
+
+    const pausedOrModal = isFrozen || modalVisible;
+    if (pausedOrModal) {
+      window.__ssIsActuallyRunning = false;
+      emitMainMessage('UNITY_PAUSED_OR_MODAL', {
+        ts: Date.now(),
+        frozen: isFrozen,
+        hoverboardModal: isBlueHoverboardModal,
+        menuModal: isGenericMenuModal || isHighScoreModal
+      });
+    } else if (isRunning) {
+      window.__ssIsActuallyRunning = true;
+    }
+
+    // 3. Gold coin detection (R > 225, G > 170, B < 65) at y = 24..31 (38%..48%) and y = 24..42
+    //    + 3-lane obstacle radar at y = 32..42 (50%..65%)
+    const laneStats = RADAR_LANE_X_64.map((cfg) => ({
+      lane: cfg.lane,
+      xMin: cfg.xMin,
+      xMax: cfg.xMax,
+      total: 0,
+      obstacle: 0,
+      lowObstacle: 0,
+      highObstacle: 0,
+      upperGoldCount: 0,
+      upperGoldXSum: 0,
+      goldCount: 0,
+      goldXSum: 0
+    }));
+
+    for (let y = 24; y <= 42; y++) {
+      for (const ls of laneStats) {
+        for (let x = ls.xMin; x <= ls.xMax; x++) {
+          const idx = (y * 64 + x) * 4;
+          const r = rgbaData[idx];
+          const g = rgbaData[idx + 1];
+          const b = rgbaData[idx + 2];
+
+          const isGold = r > 225 && g > 170 && b < 65;
+          if (isGold) {
+            ls.goldCount += 1;
+            ls.goldXSum += x;
+            if (y >= 24 && y <= 31) {
+              ls.upperGoldCount += 1;
+              ls.upperGoldXSum += x;
+            }
+          }
+
+          if (y >= 32 && y <= 42) {
+            ls.total += 1;
+            if (isGold) {
+              continue;
+            }
+            const isGravel = r >= 115 && r <= 200 && g >= 90 && g <= 160 && b >= 60 && b <= 125;
+            if (isGravel) {
+              continue;
+            }
+            const isDark = r < 85 && g < 85 && b < 85;
+            const isSaturated = Math.max(r, g, b) - Math.min(r, g, b) > 55;
+            if (isDark || isSaturated) {
+              ls.obstacle += 1;
+              if (y >= 37) {
+                ls.lowObstacle += 1;
+              } else {
+                ls.highObstacle += 1;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const obstacles = [false, false, false];
+    const lanesOpen = [true, true, true];
+    let coinLane = -1;
+    let coinXPercent = 50;
+    let bestGold = 0;
+    let upperCoinLane = -1;
+    let upperCoinXPercent = 50;
+    let bestUpperGold = 0;
+
+    for (const ls of laneStats) {
+      if (ls.goldCount >= 2 && ls.goldCount > bestGold) {
+        bestGold = ls.goldCount;
+        coinLane = ls.lane;
+        coinXPercent = Number((((ls.goldXSum / ls.goldCount) + 0.5) / 64 * 100).toFixed(2));
+      }
+      if (ls.upperGoldCount >= 2 && ls.upperGoldCount > bestUpperGold) {
+        bestUpperGold = ls.upperGoldCount;
+        upperCoinLane = ls.lane;
+        upperCoinXPercent = Number((((ls.upperGoldXSum / ls.upperGoldCount) + 0.5) / 64 * 100).toFixed(2));
+      }
+      if (ls.total > 0 && ls.obstacle / ls.total >= 0.35) {
+        obstacles[ls.lane] = true;
+        lanesOpen[ls.lane] = false;
+      }
+    }
+
+    let centerObstacleType = 'none';
+    if (obstacles[1]) {
+      const cStat = laneStats[1];
+      centerObstacleType = cStat.lowObstacle > cStat.highObstacle * 1.4 ? 'low' : 'high';
+    }
+
+    const result = {
+      motionActive: !pausedOrModal,
+      frozen: isFrozen,
+      modalDetected: modalVisible,
+      hoverboardModal: isBlueHoverboardModal,
+      lanesOpen,
+      obstacles,
+      centerObstacleType,
+      coinLane,
+      coinXPercent,
+      upperCoinLane,
+      upperCoinXPercent
+    };
+
+    if (isRunning && !pausedOrModal) {
+      emitMainMessage('RADAR_SCAN', result);
+    }
+
+    return result;
+  }
+
+  function runMotionAndRadarScan() {
+    const unityCanvas = getGameCanvas();
+    const ctx = ensureRadarContext();
+    if (!unityCanvas || !ctx || typeof ctx.drawImage !== 'function' || typeof ctx.getImageData !== 'function') {
+      return null;
+    }
+    try {
+      ctx.drawImage(unityCanvas, 0, 0, 64, 64);
+      const img = ctx.getImageData(0, 0, 64, 64);
+      return checkUnityMotionAndModals(img && img.data);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function stopRadarScanner() {
+    if (radarTimer !== null) {
+      clearInterval(radarTimer);
+      radarTimer = null;
+    }
+  }
+
+  function startRadarScanner() {
+    if (radarTimer !== null) {
+      return;
+    }
+    prevRoadFrame = null;
+    frozenMs = 0;
+    radarTimer = setInterval(() => {
+      if (!isRunning) {
+        stopRadarScanner();
+        return;
+      }
+      runMotionAndRadarScan();
+    }, 80);
+  }
+
   function stopMenuAutoClicker() {
     if (autoClickTimer !== null) {
       clearInterval(autoClickTimer);
@@ -622,31 +789,17 @@
   }
 
   function startMenuAutoClicker() {
-    if (isRunning || autoClickTimer !== null) {
+    if ((isRunning && window.__ssIsActuallyRunning) || autoClickTimer !== null) {
       return;
     }
     autoClickTimer = setInterval(() => {
-      if (isRunning) {
+      if (isRunning && window.__ssIsActuallyRunning) {
         stopMenuAutoClicker();
         return;
       }
-      sendSpaceToUnity();
+      // Single click on PLAY (0.60, 0.89); no Space spam!
+      advanceUnityMenuWithoutHoverboard({ allowHighScoreSpace: false });
     }, 700);
-  }
-
-  function onMenuOverlayDetected(reason) {
-    const now = Date.now();
-    if (isRunning) {
-      isRunning = false;
-      stopRadarScanner();
-      setRootClasses({ runActive: false, maskMenus: true });
-      lastOverlayEmitMs = now;
-      emitMainMessage('RUN_CRASHED', { ts: now, reason });
-    } else if (now - lastOverlayEmitMs > 300) {
-      lastOverlayEmitMs = now;
-      emitMainMessage('MENU_DETECTED', { ts: now, reason });
-    }
-    startMenuAutoClicker();
   }
 
   function installConsoleAndUnityLoaderHooks() {
@@ -655,15 +808,13 @@
       const wrappedLog = function (...args) {
         try {
           const joined = args.map((a) => (typeof a === 'string' ? a : '')).join(' ').toLowerCase();
-          if (
-            joined.includes('gameplaystop') ||
-            joined.includes('needhoverboard') ||
-            joined.includes('need hoverboard') ||
-            joined.includes('newhighscore') ||
-            joined.includes('new high score') ||
-            joined.includes('gameover')
-          ) {
-            onMenuOverlayDetected('console_log');
+          if (joined.includes('needhoverboard') || joined.includes('need hoverboard')) {
+            window.__ssIsActuallyRunning = false;
+            clickHoverboardClose();
+            emitMainMessage('UNITY_PAUSED_OR_MODAL', { ts: Date.now(), hoverboardModal: true });
+          } else if (joined.includes('newhighscore') || joined.includes('new high score')) {
+            window.__ssIsActuallyRunning = false;
+            sendSingleHighScoreSpace();
           }
         } catch (_) {
           // Ignore
@@ -673,46 +824,6 @@
       wrappedLog[HOOKED_SYMBOL] = true;
       try {
         console.log = wrappedLog;
-      } catch (_) {
-        // Ignore
-      }
-    }
-
-    const desc = Object.getOwnPropertyDescriptor(window, 'UnityLoader');
-    if (!desc || desc.configurable !== false) {
-      let currentLoader = window.UnityLoader;
-      const wrapLoader = (loader) => {
-        if (!loader || typeof loader !== 'object' || loader[HOOKED_SYMBOL]) {
-          return loader;
-        }
-        return new Proxy(loader, {
-          get(target, prop, receiver) {
-            if (prop === HOOKED_SYMBOL) {
-              return true;
-            }
-            const val = Reflect.get(target, prop, receiver);
-            if (prop === 'instantiate' && typeof val === 'function') {
-              return function (...args) {
-                emitMainMessage('UNITY_INSTANTIATING');
-                return val.apply(target, args);
-              };
-            }
-            return typeof val === 'function' ? val.bind(target) : val;
-          }
-        });
-      };
-      currentLoader = wrapLoader(currentLoader);
-      try {
-        Object.defineProperty(window, 'UnityLoader', {
-          configurable: true,
-          enumerable: true,
-          get() {
-            return currentLoader;
-          },
-          set(nextLoader) {
-            currentLoader = wrapLoader(nextLoader);
-          }
-        });
       } catch (_) {
         // Ignore
       }
@@ -745,6 +856,8 @@
       case 'gameplayStart':
         return function hookedGameplayStart(...args) {
           isRunning = true;
+          window.__ssIsActuallyRunning = true;
+          window.__ssBlockUnitySpace = true;
           stopMenuAutoClicker();
           startRadarScanner();
           const root = document.documentElement;
@@ -766,6 +879,8 @@
       case 'gameplayStop':
         return function hookedGameplayStop(...args) {
           isRunning = false;
+          window.__ssIsActuallyRunning = false;
+          window.__ssBlockUnitySpace = true;
           stopRadarScanner();
           setRootClasses({ runActive: false, maskMenus: true });
           emitMainMessage('RUN_CRASHED', { ts: Date.now(), reason: 'poki_gameplay_stop' });
@@ -869,7 +984,11 @@
     }
 
     if (data.action === 'TRIGGER_UNITY_SPACE') {
-      sendSpaceToUnity();
+      advanceUnityMenuWithoutHoverboard({ allowHighScoreSpace: Boolean(data.allowHighScoreSpace) });
+    } else if (data.action === 'TRIGGER_UNITY_PLAY_CLICK') {
+      clickPlayButton();
+    } else if (data.action === 'TRIGGER_HOVERBOARD_CLOSE') {
+      clickHoverboardClose();
     } else if (data.action === 'TRIGGER_UNITY_KEY') {
       dispatchUnityKey(data);
     } else if (data.action === 'START_MENU_AUTOCLICK') {
@@ -883,9 +1002,11 @@
     }
   });
 
-  window.__subwaySlotSendSpaceToUnity = sendSpaceToUnity;
-  window.__subwaySlotAnalyzeRadarBuffer = analyzeRadarBuffer;
-  window.__subwaySlotRunRadarScan = runRadarScan;
+  window.__subwaySlotClickPlay = clickPlayButton;
+  window.__subwaySlotClickHoverboardClose = clickHoverboardClose;
+  window.__subwaySlotSendHighScoreSpace = sendSingleHighScoreSpace;
+  window.__subwaySlotCheckMotionAndModals = checkUnityMotionAndModals;
+  window.__subwaySlotRunRadarScan = runMotionAndRadarScan;
   window.__subwaySlotIsRunning = () => isRunning;
   window.__subwaySlotAudioControl = {
     mute: muteUnityAudio,
@@ -895,8 +1016,7 @@
 
   applyInitialIdleMask();
   seedInfiniteInventory();
-  installCanvasPointerBlocker();
-  installSpaceBlocker();
+  installCanvasDoubleClickGuard();
   installWebAudioHook();
   installWebAudioCoinHook();
   installWebGLPreservePatch();
