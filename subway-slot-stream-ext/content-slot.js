@@ -12,16 +12,21 @@
   const DEFAULT_BALANCE = 1200;
   const DEFAULT_HISTORY = [1.42, 3.18, 1.15, 6.75, 2.04, 12.40, 1.88, 4.10];
 
-  const TRACK_TRAVEL_MS = 1350;
+  const TRACK_TRAVEL_MS = 1250;
   const LANE_GEOMETRY = [
-    { startLeft: 44, endLeft: 33 },
-    { startLeft: 50, endLeft: 50 },
-    { startLeft: 56, endLeft: 67 }
+    { startLeft: 44.5, endLeft: 31.0 },
+    { startLeft: 50.0, endLeft: 50.0 },
+    { startLeft: 55.5, endLeft: 69.0 }
   ];
 
-  const COMMON_MULTS = [1.15, 1.25, 1.40, 1.50];
-  const RARE_MULTS = [2.00, 2.50, 3.00];
-  const JACKPOT_MULTS = [5.00, 10.00];
+  const MULTIPLIER_POOL = [
+    { value: 1.20, tier: 'common', weight: 28 },
+    { value: 1.25, tier: 'common', weight: 24 },
+    { value: 1.50, tier: 'common', weight: 18 },
+    { value: 2.00, tier: 'rare', weight: 14 },
+    { value: 3.00, tier: 'rare', weight: 10 },
+    { value: 5.00, tier: 'jackpot', weight: 6 }
+  ];
 
   const STATES = {
     IDLE_MASKED: 'IDLE_MASKED',
@@ -65,32 +70,41 @@
   let playerLane = 1;
   let runStartMs = 0;
   let runBonusMultiplier = 0;
+  let runLiveCredited = 0;
   let currentMultiplier = 1.0;
-  let botTargetMult = 2.5;
 
   let activeTrackItems = [];
   let nextTrackItemId = 1;
   let trackSpawnTimer = null;
-  let nextCashoutSpawnAtMs = 0;
+  let nextExitSpawnAtMs = 0;
+  let exitSpawnToggle = false;
 
   let prepTimers = [];
   let startFallbackTimer = null;
   let loopHandle = null;
   let loopUsesRaf = false;
+  let botOpeningTimer = null;
   let botRestartTimer = null;
   let botManeuverTimer = null;
+  let botStepCounter = 0;
+  let lastPredictiveSteerMs = 0;
+
+  let balanceFlashTimer = null;
+  let balanceCountUpHandle = null;
+  let displayedBalance = DEFAULT_BALANCE;
   let sfxContext = null;
 
   // DOM references
   let topMaskBarEl = null;
-  let highScoreShieldEl = null;
+  let rightStatsShieldEl = null;
+  let shieldTopListEl = null;
   let historyRibbonEl = null;
   let liveMultiplierEl = null;
   let livePayoutEl = null;
+  let walletCardEl = null;
   let balanceValueEl = null;
 
   let trackItemsLayerEl = null;
-  let sideCashoutBubbleEl = null;
 
   let curtainEl = null;
   let curtainBadgeEl = null;
@@ -205,6 +219,10 @@
   }
 
   function clearBotTimers() {
+    if (botOpeningTimer !== null) {
+      clearTimeout(botOpeningTimer);
+      botOpeningTimer = null;
+    }
     if (botRestartTimer !== null) {
       clearTimeout(botRestartTimer);
       botRestartTimer = null;
@@ -282,10 +300,11 @@
             : 1.0,
         history: Array.isArray(saved.history) && saved.history.length > 0 ? saved.history.slice(0, 8) : [...DEFAULT_HISTORY]
       };
+      displayedBalance = slotState.balance;
 
       renderAllUI();
       if (slotState.autoPlayEnabled && currentPipelineState !== STATES.RUNNING_UNMASKED) {
-        scheduleAutoPlayRestart(1500);
+        scheduleAutoPlayRestart(1200);
       }
     });
   }
@@ -295,6 +314,7 @@
     slotState.history = [val, ...slotState.history].slice(0, 8);
     persistState();
     renderHistoryRibbon();
+    renderRightStatsShield();
   }
 
   function renderHistoryRibbon() {
@@ -315,22 +335,105 @@
     }
   }
 
-  function renderWalletAndLiveMetrics() {
+  function renderRightStatsShield() {
+    if (!shieldTopListEl || typeof document.createElement !== 'function') {
+      return;
+    }
+    shieldTopListEl.textContent = '';
+    if (Array.isArray(shieldTopListEl.children)) {
+      shieldTopListEl.children.length = 0;
+    }
+    const topThree = [...slotState.history].sort((a, b) => b - a).slice(0, 3);
+    topThree.forEach((val, idx) => {
+      const row = document.createElement('div');
+      row.className = 'ss-shield-top-item';
+      const rank = document.createElement('span');
+      rank.textContent = `#${idx + 1}`;
+      const mult = document.createElement('span');
+      mult.textContent = formatMultiplier(val);
+      row.appendChild(rank);
+      row.appendChild(mult);
+      shieldTopListEl.appendChild(row);
+    });
+  }
+
+  function computeTimeMultiplier(nowMs = Date.now()) {
+    const elapsedSec = Math.max(0, nowMs - runStartMs) / 1000;
+    const riskCfg = RISK_CONFIG[slotState.risk] || RISK_CONFIG.x1;
+    const timeGrowth = (0.14 * elapsedSec + 0.045 * elapsedSec * elapsedSec) * riskCfg.timeRate * slotState.speedScale;
+    return Number((1 + timeGrowth).toFixed(2));
+  }
+
+  function computeCurrentMultiplier(nowMs = Date.now()) {
+    return Number((computeTimeMultiplier(nowMs) + runBonusMultiplier).toFixed(2));
+  }
+
+  function computeTotalRunWin(nowMs = Date.now()) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+      return 0;
+    }
+    const timeMult = computeTimeMultiplier(nowMs);
+    return Number((activeBet * timeMult + runLiveCredited).toFixed(2));
+  }
+
+  function triggerBalanceFlashAndCountUp(fromVal, toVal) {
+    if (walletCardEl) {
+      walletCardEl.className = 'ss-balance-flash';
+      if (balanceFlashTimer !== null) {
+        clearTimeout(balanceFlashTimer);
+      }
+      balanceFlashTimer = setTimeout(() => {
+        balanceFlashTimer = null;
+        if (walletCardEl) {
+          walletCardEl.className = '';
+        }
+      }, 450);
+    }
+
+    if (balanceCountUpHandle !== null) {
+      clearTimeout(balanceCountUpHandle);
+      balanceCountUpHandle = null;
+    }
+
+    // Immediate text update + smooth count-up steps when animation loop runs
+    const startMs = Date.now();
+    const durationMs = 280;
+    const stepCountUp = () => {
+      const p = Math.min(1, (Date.now() - startMs) / durationMs);
+      displayedBalance = Number((fromVal + (toVal - fromVal) * p).toFixed(2));
+      if (balanceValueEl) {
+        balanceValueEl.textContent = `БАЛАНС: ${formatMoney(displayedBalance)}`;
+      }
+      if (p < 1) {
+        balanceCountUpHandle = setTimeout(stepCountUp, 32);
+      } else {
+        displayedBalance = toVal;
+        balanceCountUpHandle = null;
+      }
+    };
+
+    displayedBalance = toVal;
     if (balanceValueEl) {
+      balanceValueEl.textContent = `БАЛАНС: ${formatMoney(toVal)}`;
+    }
+    if (fromVal !== toVal) {
+      balanceCountUpHandle = setTimeout(stepCountUp, 32);
+    }
+  }
+
+  function renderWalletAndLiveMetrics() {
+    if (balanceValueEl && balanceCountUpHandle === null) {
+      displayedBalance = slotState.balance;
       balanceValueEl.textContent = `БАЛАНС: ${formatMoney(slotState.balance)}`;
     }
     const displayMult = currentPipelineState === STATES.RUNNING_UNMASKED ? currentMultiplier : 1.0;
-    const displayPayout =
-      currentPipelineState === STATES.RUNNING_UNMASKED ? activeBet * currentMultiplier : 0;
+    const displayPayout = currentPipelineState === STATES.RUNNING_UNMASKED ? computeTotalRunWin() : 0;
 
     if (liveMultiplierEl) {
       liveMultiplierEl.textContent = formatMultiplier(displayMult);
     }
     if (livePayoutEl) {
       livePayoutEl.textContent = `+ ${formatMoney(displayPayout)}`;
-    }
-    if (sideCashoutBubbleEl) {
-      sideCashoutBubbleEl.textContent = `💰 ЗАБРАТЬ ${formatMoney(displayPayout)}`;
     }
   }
 
@@ -359,7 +462,7 @@
 
     if (mainActionBtnEl && mainActionTitleEl && mainActionSubEl) {
       if (currentPipelineState === STATES.RUNNING_UNMASKED) {
-        const liveWin = activeBet * currentMultiplier;
+        const liveWin = computeTotalRunWin();
         mainActionBtnEl.className = 'is-cashout';
         mainActionBtnEl.disabled = false;
         mainActionTitleEl.textContent = `ЗАБРАТЬ ${formatMoney(liveWin)}`;
@@ -367,7 +470,7 @@
       } else if (currentPipelineState === STATES.STARTING_RUN) {
         mainActionBtnEl.className = '';
         mainActionBtnEl.disabled = true;
-        mainActionTitleEl.textContent = 'ЗАПУСК ЗАБЕГА...';
+        mainActionTitleEl.textContent = 'СДЕЛАТЬ СТАВКУ';
         mainActionSubEl.textContent = formatMoney(activeBet || slotState.bet);
       } else {
         mainActionBtnEl.className = '';
@@ -415,6 +518,7 @@
 
   function renderAllUI() {
     renderHistoryRibbon();
+    renderRightStatsShield();
     renderWalletAndLiveMetrics();
     renderBottomDeck();
   }
@@ -485,26 +589,21 @@
     }, 540);
   }
 
-  /**
-   * Pick a random multiplier tier according to slot probabilities:
-   * 70% common (x1.15..x1.50), 22% medium (x2.00..x3.00), 8% rare (x5.00..x10.00).
-   */
   function rollMultiplierSpec() {
-    const r = Math.random();
-    if (r < 0.7) {
-      const value = COMMON_MULTS[Math.floor(Math.random() * COMMON_MULTS.length)];
-      return { value, tier: 'common' };
+    const totalWeight = MULTIPLIER_POOL.reduce((acc, entry) => acc + entry.weight, 0);
+    let r = Math.random() * totalWeight;
+    for (const entry of MULTIPLIER_POOL) {
+      r -= entry.weight;
+      if (r <= 0) {
+        return { value: entry.value, tier: entry.tier };
+      }
     }
-    if (r < 0.92) {
-      const value = RARE_MULTS[Math.floor(Math.random() * RARE_MULTS.length)];
-      return { value, tier: 'rare' };
-    }
-    const value = JACKPOT_MULTS[Math.floor(Math.random() * JACKPOT_MULTS.length)];
-    return { value, tier: 'jackpot' };
+    return { value: 1.25, tier: 'common' };
   }
 
   /**
-   * Spawn a 3D rail item (multiplier token or 💰 ЗАБРАТЬ pickup) at the horizon (top: 34%).
+   * Spawn a 3D rail item (x1.20..x5.00 multiplier or 💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! booster)
+   * at the horizon (top: 38%, scale(0.28)).
    */
   function spawnTrackItem(options = {}) {
     if (!trackItemsLayerEl || typeof document.createElement !== 'function') {
@@ -516,13 +615,19 @@
         ? options.lane
         : Math.floor(Math.random() * 3);
 
-    const kind = options.kind || (nowMs >= nextCashoutSpawnAtMs && nextCashoutSpawnAtMs > 0 ? 'cashout' : 'multiplier');
-    if (kind === 'cashout') {
-      nextCashoutSpawnAtMs = nowMs + 6000 + Math.floor(Math.random() * 3001);
+    let kind = options.kind;
+    if (!kind) {
+      if (nextExitSpawnAtMs > 0 && nowMs >= nextExitSpawnAtMs) {
+        exitSpawnToggle = !exitSpawnToggle;
+        kind = exitSpawnToggle ? 'cashout' : 'exit';
+        nextExitSpawnAtMs = nowMs + 8000 + Math.floor(Math.random() * 2001);
+      } else {
+        kind = 'multiplier';
+      }
     }
 
     let value = 0;
-    let tier = 'cashout';
+    let tier = kind;
     if (kind === 'multiplier') {
       if (typeof options.value === 'number') {
         value = options.value;
@@ -543,10 +648,13 @@
     tokenEl.className = 'ss-track-token';
     const labelEl = document.createElement('span');
     labelEl.className = 'ss-track-token-label';
-    labelEl.textContent =
-      kind === 'cashout'
-        ? `💰 ЗАБРАТЬ ${formatMoney(activeBet * currentMultiplier)}`
-        : `x${value.toFixed(2)}`;
+    if (kind === 'cashout') {
+      labelEl.textContent = '💰 ЗАБРАТЬ!';
+    } else if (kind === 'exit') {
+      labelEl.textContent = '🚪 ВЫЙТИ!';
+    } else {
+      labelEl.textContent = `x${value.toFixed(2)}`;
+    }
     tokenEl.appendChild(labelEl);
 
     const shadowEl = document.createElement('div');
@@ -555,7 +663,7 @@
     itemEl.appendChild(tokenEl);
     itemEl.appendChild(shadowEl);
 
-    if (kind === 'cashout') {
+    if (kind === 'cashout' || kind === 'exit') {
       itemEl.addEventListener('click', (e) => {
         if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
         triggerInGameCashout();
@@ -564,9 +672,9 @@
 
     const laneGeo = LANE_GEOMETRY[lane];
     if (itemEl.style) {
-      itemEl.style.top = '34%';
+      itemEl.style.top = '38%';
       itemEl.style.left = `${laneGeo.startLeft}%`;
-      itemEl.style.transform = 'translate(-50%, -50%) scale(0.32)';
+      itemEl.style.transform = 'translate(-50%, -50%) scale(0.28)';
     }
 
     trackItemsLayerEl.appendChild(itemEl);
@@ -578,8 +686,11 @@
       value,
       tier,
       spawnedAtMs: typeof options.spawnedAtMs === 'number' ? options.spawnedAtMs : nowMs,
-      topPercent: 34,
-      prevTopPercent: 34,
+      progress: 0,
+      prevProgress: 0,
+      topPercent: 38,
+      leftPercent: laneGeo.startLeft,
+      scale: 0.28,
       resolved: false,
       collected: false,
       missed: false,
@@ -595,7 +706,7 @@
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return;
     }
-    const delay = 1400 + Math.floor(Math.random() * 801);
+    const delay = 1600 + Math.floor(Math.random() * 601);
     trackSpawnTimer = setTimeout(() => {
       if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
         return;
@@ -606,23 +717,38 @@
   }
 
   /**
-   * Trigger in-game cashout with cartoon success banner over Jake.
+   * Immediately credit multiplier reward to live balance during the run (NO run interruption!).
    */
+  function onMultiplierPickedUp(item, nowMs = Date.now()) {
+    const prevBalance = slotState.balance;
+    const reward = Number((activeBet * item.value).toFixed(2));
+
+    slotState.balance = Number((slotState.balance + reward).toFixed(2));
+    runLiveCredited = Number((runLiveCredited + reward).toFixed(2));
+    runBonusMultiplier = Number((runBonusMultiplier + item.value).toFixed(2));
+    currentMultiplier = computeCurrentMultiplier(nowMs);
+    persistState();
+
+    triggerBalanceFlashAndCountUp(prevBalance, slotState.balance);
+    spawnSparkBurst();
+    spawnPopupText(`+${formatMoney(reward)} (x${item.value.toFixed(2)})`, 'ss-money-popup', 920);
+    playCoinChime();
+  }
+
   function triggerInGameCashout() {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return false;
     }
-    currentMultiplier = computeCurrentMultiplier(Date.now());
-    const payout = Number((activeBet * currentMultiplier).toFixed(2));
+    const totalWin = computeTotalRunWin(Date.now());
     spawnSparkBurst();
-    spawnPopupText(`ВЫХОД УСПЕШЕН! +${formatMoney(payout)}`, 'ss-cashout-banner', 1100);
+    spawnPopupText(`ВЫХОД УСПЕШЕН! +${formatMoney(totalWin)}`, 'ss-cashout-banner', 1100);
     playCoinChime();
     return cashOutRun();
   }
 
   /**
-   * Advance all 3D rail items from horizon (34%) to Jake's feet (78%) over 1350ms,
-   * checking lane-matching collection at top: 74%..80%.
+   * 60 FPS perspective rail interpolation (top: 38% -> 77%, scale 0.28 -> 1.12 over 1250ms)
+   * + predictive 500ms-before-arrival bot steering onto target lane.
    */
   function updateTrackItems(nowMs = Date.now()) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
@@ -633,52 +759,65 @@
     for (const item of activeTrackItems) {
       const progress = Math.max(0, (nowMs - item.spawnedAtMs) / TRACK_TRAVEL_MS);
       const laneGeo = LANE_GEOMETRY[item.lane] || LANE_GEOMETRY[1];
-      const topPercent = 34 + (78 - 34) * progress;
+      const topPercent = 38 + (77 - 38) * progress;
       const leftPercent = laneGeo.startLeft + (laneGeo.endLeft - laneGeo.startLeft) * progress;
-      const scale = 0.32 + (1.15 - 0.32) * progress;
+      const scale = 0.28 + (1.12 - 0.28) * progress;
 
-      item.prevTopPercent = item.topPercent;
+      item.prevProgress = item.progress;
+      item.progress = progress;
       item.topPercent = topPercent;
+      item.leftPercent = leftPercent;
+      item.scale = scale;
 
       if (item.el && item.el.style) {
         item.el.style.top = `${topPercent.toFixed(2)}%`;
         item.el.style.left = `${leftPercent.toFixed(2)}%`;
         item.el.style.transform = `translate(-50%, -50%) scale(${scale.toFixed(3)})`;
       }
-      if (item.kind === 'cashout' && item.labelEl) {
-        item.labelEl.textContent = `💰 ЗАБРАТЬ ${formatMoney(activeBet * currentMultiplier)}`;
+
+      // Predictive bot steering ~500ms before arrival (remainingMs <= 550ms -> progress >= 0.56)
+      if (
+        slotState.autoPlayEnabled &&
+        !item.resolved &&
+        progress >= 0.56 &&
+        progress < 0.85 &&
+        item.lane !== playerLane &&
+        nowMs - lastPredictiveSteerMs >= 140
+      ) {
+        lastPredictiveSteerMs = nowMs;
+        const stepCmd = item.lane < playerLane ? BOT_KEY_MAP.left : BOT_KEY_MAP.right;
+        switchLane(stepCmd.laneDelta);
+        postToMain('TRIGGER_UNITY_KEY', {
+          key: stepCmd.key,
+          code: stepCmd.code,
+          keyCode: stepCmd.keyCode
+        });
       }
 
       const inPickupZone =
-        (topPercent >= 74 && topPercent <= 80) || (item.prevTopPercent < 74 && topPercent >= 74 && topPercent <= 86);
+        (progress >= 0.85 && progress <= 1.15) ||
+        (item.prevProgress < 0.85 && progress >= 0.85 && progress <= 1.25);
 
-      if (!item.resolved && inPickupZone) {
-        if (playerLane === item.lane) {
-          item.resolved = true;
-          item.collected = true;
-          removeElementSafe(item.el);
+      if (!item.resolved && inPickupZone && playerLane === item.lane) {
+        item.resolved = true;
+        item.collected = true;
+        removeElementSafe(item.el);
 
-          if (item.kind === 'cashout') {
-            triggerInGameCashout();
-            return;
-          }
-
-          runBonusMultiplier = Number((runBonusMultiplier + item.value).toFixed(2));
-          const deltaMoney = activeBet * item.value;
-          currentMultiplier = computeCurrentMultiplier(nowMs);
-          spawnSparkBurst();
-          spawnPopupText(`+${item.value.toFixed(2)}x (+${formatMoney(deltaMoney)})`, 'ss-money-popup', 900);
-          playCoinChime();
-          continue;
+        if (item.kind === 'cashout' || item.kind === 'exit') {
+          triggerInGameCashout();
+          return;
         }
+
+        onMultiplierPickedUp(item, nowMs);
+        continue;
       }
 
-      if (!item.resolved && topPercent > 80) {
+      if (!item.resolved && progress > 1.15) {
         item.resolved = true;
         item.missed = true;
       }
 
-      if (topPercent > 94) {
+      if (progress > 1.38) {
         removeElementSafe(item.el);
         continue;
       }
@@ -689,22 +828,12 @@
     activeTrackItems = survivors;
   }
 
-  function computeCurrentMultiplier(nowMs = Date.now()) {
-    const elapsedSec = Math.max(0, nowMs - runStartMs) / 1000;
-    const riskCfg = RISK_CONFIG[slotState.risk] || RISK_CONFIG.x1;
-    const timeGrowth = (0.14 * elapsedSec + 0.045 * elapsedSec * elapsedSec) * riskCfg.timeRate * slotState.speedScale;
-    return Number((1 + timeGrowth + runBonusMultiplier).toFixed(2));
-  }
-
-  function checkAutoCashout() {
+  function checkExplicitAutoCashout(nowMs = Date.now()) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return false;
     }
-    if (slotState.autoCashoutEnabled && currentMultiplier >= slotState.autoCashoutMult) {
-      cashOutRun();
-      return true;
-    }
-    if (slotState.autoPlayEnabled && currentMultiplier >= botTargetMult) {
+    // Only user-enabled АВТО-ВЫВОД on distance growth interrupts run; pickups NEVER interrupt!
+    if (slotState.autoCashoutEnabled && computeTimeMultiplier(nowMs) >= slotState.autoCashoutMult) {
       cashOutRun();
       return true;
     }
@@ -723,7 +852,7 @@
     currentMultiplier = computeCurrentMultiplier(nowMs);
     renderWalletAndLiveMetrics();
     renderBottomDeck();
-    checkAutoCashout();
+    checkExplicitAutoCashout(nowMs);
   }
 
   function startMultiplierLoop() {
@@ -755,9 +884,6 @@
     }
   }
 
-  /**
-   * Switch Jake's tracked lane (-1 left, +1 right). NEVER awards money on its own.
-   */
   function switchLane(delta) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return playerLane;
@@ -766,7 +892,7 @@
     return playerLane;
   }
 
-  function scheduleAutoPlayRestart(delayMs = 1500) {
+  function scheduleAutoPlayRestart(delayMs = 1200) {
     if (botRestartTimer !== null) {
       clearTimeout(botRestartTimer);
       botRestartTimer = null;
@@ -786,43 +912,58 @@
     }, delayMs);
   }
 
+  /**
+   * Smart survival + multiplier-seeking Auto-Play Bot:
+   * - 800ms after RUN_STARTED: clears guaranteed opening barrier via ArrowUp / side lane dodge.
+   * - Every 420-580ms: alternates lane alignment onto target multiplier with preventive jumps/rolls.
+   */
   function startBotPlayLoop() {
-    if (botManeuverTimer !== null) {
-      clearTimeout(botManeuverTimer);
-      botManeuverTimer = null;
-    }
+    clearBotTimers();
     if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return;
     }
 
-    botTargetMult = slotState.autoCashoutEnabled
-      ? slotState.autoCashoutMult
-      : Number((1.80 + Math.random() * 4.70).toFixed(2));
+    botStepCounter = 0;
+
+    botOpeningTimer = setTimeout(() => {
+      botOpeningTimer = null;
+      if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
+        return;
+      }
+      const openingCmd = playerLane === 1 ? BOT_KEY_MAP.up : BOT_KEY_MAP.right;
+      postToMain('TRIGGER_UNITY_KEY', {
+        key: openingCmd.key,
+        code: openingCmd.code,
+        keyCode: openingCmd.keyCode
+      });
+    }, 800);
 
     const scheduleNextManeuver = () => {
       if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
         botManeuverTimer = null;
         return;
       }
-      const delay = 350 + Math.floor(Math.random() * 301);
+      const delay = 420 + Math.floor(Math.random() * 161);
       botManeuverTimer = setTimeout(() => {
         if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
           botManeuverTimer = null;
           return;
         }
 
-        // Steer toward approaching multiplier if visible, otherwise dodge organically
-        const targetItem = activeTrackItems.find(
-          (item) => !item.resolved && (item.kind === 'multiplier' || currentMultiplier >= botTargetMult * 0.75)
-        );
+        botStepCounter += 1;
+        const targetItem = activeTrackItems.find((item) => !item.resolved && item.progress < 0.92);
         let chosen;
+
         if (targetItem && targetItem.lane < playerLane) {
           chosen = BOT_KEY_MAP.left;
         } else if (targetItem && targetItem.lane > playerLane) {
           chosen = BOT_KEY_MAP.right;
+        } else if (botStepCounter % 3 === 0) {
+          chosen = BOT_KEY_MAP.down;
+        } else if (botStepCounter % 2 === 0) {
+          chosen = BOT_KEY_MAP.up;
         } else {
-          const choices = [BOT_KEY_MAP.left, BOT_KEY_MAP.right, BOT_KEY_MAP.up, BOT_KEY_MAP.down];
-          chosen = choices[Math.floor(Math.random() * choices.length)];
+          chosen = playerLane < 2 ? BOT_KEY_MAP.right : BOT_KEY_MAP.left;
         }
 
         if (chosen.laneDelta !== 0) {
@@ -853,7 +994,7 @@
       if (currentPipelineState === STATES.RUNNING_UNMASKED) {
         startBotPlayLoop();
       } else if (currentPipelineState !== STATES.STARTING_RUN) {
-        scheduleAutoPlayRestart(1500);
+        scheduleAutoPlayRestart(1200);
       }
     } else {
       clearBotTimers();
@@ -910,6 +1051,7 @@
 
   function resetBalanceSilently() {
     slotState.balance = DEFAULT_BALANCE;
+    displayedBalance = DEFAULT_BALANCE;
     persistState();
     renderWalletAndLiveMetrics();
     renderBottomDeck();
@@ -984,18 +1126,18 @@
       const rightCol = document.createElement('div');
       rightCol.className = 'ss-top-right';
 
-      const walletCard = document.createElement('div');
-      walletCard.id = 'ss-wallet-card';
+      walletCardEl = document.createElement('div');
+      walletCardEl.id = 'ss-wallet-card';
       const coinIcon = document.createElement('span');
       coinIcon.className = 'ss-wallet-icon';
       coinIcon.textContent = '◈';
       balanceValueEl = document.createElement('span');
       balanceValueEl.id = 'ss-balance-value';
       balanceValueEl.textContent = `БАЛАНС: ${formatMoney(slotState.balance)}`;
-      walletCard.appendChild(coinIcon);
-      walletCard.appendChild(balanceValueEl);
+      walletCardEl.appendChild(coinIcon);
+      walletCardEl.appendChild(balanceValueEl);
 
-      rightCol.appendChild(walletCard);
+      rightCol.appendChild(walletCardEl);
 
       topMaskBarEl.appendChild(leftCol);
       topMaskBarEl.appendChild(centerCol);
@@ -1003,57 +1145,45 @@
       mountParent.appendChild(topMaskBarEl);
     }
 
-    if (!highScoreShieldEl && !document.getElementById('ss-highscore-shield')) {
-      highScoreShieldEl = document.createElement('div');
-      highScoreShieldEl.id = 'ss-highscore-shield';
+    if (!rightStatsShieldEl && !document.getElementById('ss-right-stats-shield')) {
+      rightStatsShieldEl = document.createElement('div');
+      rightStatsShieldEl.id = 'ss-right-stats-shield';
 
       const shieldText = document.createElement('div');
       shieldText.className = 'ss-shield-text';
-      shieldText.textContent = 'LIVE RTP: 98.5% • MAX WIN: 5,000x';
+      shieldText.textContent = 'ТОП ИКСЫ СЕССИИ';
 
-      const subRow = document.createElement('div');
-      subRow.className = 'ss-shield-subrow';
+      const rtpLabel = document.createElement('div');
+      rtpLabel.className = 'ss-shield-rtp';
+      rtpLabel.textContent = 'LIVE RTP 98.5%';
 
-      const statusLabel = document.createElement('span');
-      statusLabel.className = 'ss-shield-status';
-      statusLabel.textContent = 'STREAM VERIFIED';
+      shieldTopListEl = document.createElement('div');
+      shieldTopListEl.className = 'ss-shield-top-list';
+
+      rightStatsShieldEl.appendChild(shieldText);
+      rightStatsShieldEl.appendChild(rtpLabel);
+      rightStatsShieldEl.appendChild(shieldTopListEl);
 
       if (typeof document.createElementNS === 'function') {
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-        setAttrSafe(svg, 'viewBox', '0 0 110 28');
+        setAttrSafe(svg, 'viewBox', '0 0 140 26');
         svg.setAttribute('class', 'ss-shield-sparkline');
         const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
         pathEl.setAttribute('fill', 'none');
         pathEl.setAttribute('stroke', '#34d399');
         pathEl.setAttribute('stroke-width', '2.2');
-        pathEl.setAttribute('points', '2,24 22,19 38,22 56,12 74,16 92,6 108,3');
+        pathEl.setAttribute('points', '2,22 24,18 46,20 70,11 94,14 116,5 138,2');
         svg.appendChild(pathEl);
-        subRow.appendChild(statusLabel);
-        subRow.appendChild(svg);
-      } else {
-        subRow.appendChild(statusLabel);
+        rightStatsShieldEl.appendChild(svg);
       }
 
-      highScoreShieldEl.appendChild(shieldText);
-      highScoreShieldEl.appendChild(subRow);
-      mountParent.appendChild(highScoreShieldEl);
+      mountParent.appendChild(rightStatsShieldEl);
     }
 
     if (!trackItemsLayerEl && !document.getElementById('ss-track-items-layer')) {
       trackItemsLayerEl = document.createElement('div');
       trackItemsLayerEl.id = 'ss-track-items-layer';
       mountParent.appendChild(trackItemsLayerEl);
-    }
-
-    if (!sideCashoutBubbleEl && !document.getElementById('ss-side-cashout-bubble')) {
-      sideCashoutBubbleEl = document.createElement('button');
-      sideCashoutBubbleEl.id = 'ss-side-cashout-bubble';
-      sideCashoutBubbleEl.type = 'button';
-      sideCashoutBubbleEl.textContent = '💰 ЗАБРАТЬ 0.00 €';
-      sideCashoutBubbleEl.addEventListener('click', () => {
-        triggerInGameCashout();
-      });
-      mountParent.appendChild(sideCashoutBubbleEl);
     }
 
     if (!popupLayerEl && !document.getElementById('ss-popup-layer')) {
@@ -1302,6 +1432,7 @@
         const nextBal = Number(modalBalanceInputEl.value);
         if (Number.isFinite(nextBal) && nextBal >= 0) {
           slotState.balance = Number(nextBal.toFixed(2));
+          displayedBalance = slotState.balance;
         }
         const nextSpd = Number(modalSpeedInputEl.value);
         if (Number.isFinite(nextSpd) && nextSpd > 0) {
@@ -1336,9 +1467,8 @@
         }
         for (const el of [
           topMaskBarEl,
-          highScoreShieldEl,
+          rightStatsShieldEl,
           trackItemsLayerEl,
-          sideCashoutBubbleEl,
           popupLayerEl,
           curtainEl,
           bottomDeckEl,
@@ -1358,11 +1488,15 @@
     postToMain('START_MENU_AUTOCLICK');
 
     const t1 = setTimeout(() => {
-      postToMain('TRIGGER_UNITY_SPACE');
+      if (currentPipelineState !== STATES.RUNNING_UNMASKED && !(window.__subwaySlotIsRunning && window.__subwaySlotIsRunning())) {
+        postToMain('TRIGGER_UNITY_SPACE');
+      }
     }, 900);
 
     const t2 = setTimeout(() => {
-      postToMain('TRIGGER_UNITY_SPACE');
+      if (currentPipelineState !== STATES.RUNNING_UNMASKED && !(window.__subwaySlotIsRunning && window.__subwaySlotIsRunning())) {
+        postToMain('TRIGGER_UNITY_SPACE');
+      }
     }, 1800);
 
     prepTimers.push(t1, t2);
@@ -1379,8 +1513,9 @@
     playerLane = 1;
     runStartMs = Date.now();
     runBonusMultiplier = 0;
+    runLiveCredited = 0;
     currentMultiplier = 1.0;
-    nextCashoutSpawnAtMs = runStartMs + 6000 + Math.floor(Math.random() * 3001);
+    nextExitSpawnAtMs = runStartMs + 8000 + Math.floor(Math.random() * 2001);
 
     setMaskState({ masked: false, runActive: true });
     renderAllUI();
@@ -1392,6 +1527,9 @@
     }
   }
 
+  /**
+   * Seamless bet start: zero intermediate "ЗАПУСК ЗАБЕГА..." screen.
+   */
   function startBetRun() {
     if (currentPipelineState === STATES.STARTING_RUN || currentPipelineState === STATES.RUNNING_UNMASKED) {
       return false;
@@ -1404,6 +1542,7 @@
 
     activeBet = Math.min(slotState.balance, desiredBet);
     slotState.balance = Number((slotState.balance - activeBet).toFixed(2));
+    displayedBalance = slotState.balance;
     persistState();
 
     clearPrepTimers();
@@ -1412,28 +1551,27 @@
     clearTrackItems();
     stopMultiplierLoop();
 
-    currentPipelineState = STATES.STARTING_RUN;
     setBetArmedAttr(true);
     currentMultiplier = 1.0;
     runBonusMultiplier = 0;
+    runLiveCredited = 0;
 
-    setMaskState({ masked: true, runActive: false });
-    renderCurtain({
-      mode: 'idle',
-      badge: 'ЗАПУСК ЗАБЕГА',
-      title: 'ЗАПУСК ЗАБЕГА...',
-      payout: '',
-      mult: '',
-      subtitle: 'Синхронизация со стартом игры',
-      buttonText: 'ЗАПУСК...',
-      buttonDisabled: true
-    });
-    renderAllUI();
-
+    // Immediately lift curtain seamlessly without any flashing intermediate modal
+    setMaskState({ masked: false, runActive: true });
     postToMain('UNMUTE_UNITY_AUDIO');
-    if (!backgroundSceneRunning) {
-      postToMain('TRIGGER_UNITY_SPACE');
+
+    const unityAlreadyRunning =
+      backgroundSceneRunning || (typeof window.__subwaySlotIsRunning === 'function' && window.__subwaySlotIsRunning());
+
+    if (unityAlreadyRunning) {
+      backgroundSceneRunning = false;
+      enterRunningUnmasked();
+      return true;
     }
+
+    currentPipelineState = STATES.STARTING_RUN;
+    renderAllUI();
+    postToMain('TRIGGER_UNITY_SPACE');
 
     startFallbackTimer = setTimeout(() => {
       if (currentPipelineState === STATES.STARTING_RUN) {
@@ -1457,17 +1595,28 @@
     clearTrackItems();
     stopMultiplierLoop();
 
+    const nowMs = Date.now();
     if (currentPipelineState === STATES.RUNNING_UNMASKED && typeof explicitPayoutOverride !== 'number') {
-      currentMultiplier = computeCurrentMultiplier(Date.now());
+      currentMultiplier = computeCurrentMultiplier(nowMs);
     }
 
     const lockedMult = currentMultiplier;
     const isExplicitOverride = typeof explicitPayoutOverride === 'number';
-    const payout = isExplicitOverride
+    const totalWin = isExplicitOverride
       ? Number(explicitPayoutOverride)
-      : Number((activeBet * lockedMult).toFixed(2));
+      : computeTotalRunWin(nowMs);
 
-    slotState.balance = Number((slotState.balance + payout).toFixed(2));
+    // Avoid double-counting rewards already added live to balance on pickup
+    const remainingToCredit = isExplicitOverride
+      ? totalWin
+      : Math.max(0, Number((totalWin - runLiveCredited).toFixed(2)));
+
+    const prevBal = slotState.balance;
+    slotState.balance = Number((slotState.balance + remainingToCredit).toFixed(2));
+    displayedBalance = slotState.balance;
+    if (remainingToCredit > 0) {
+      triggerBalanceFlashAndCountUp(prevBal, slotState.balance);
+    }
     pushHistoryMultiplier(lockedMult);
 
     currentPipelineState = STATES.CASHED_OUT_MASKED;
@@ -1477,10 +1626,10 @@
     renderCurtain({
       mode: 'win',
       badge: 'ВЫИГРЫШ',
-      title: isExplicitOverride ? `ВЫИГРЫШ ЗАБРАН! +${payout} €` : 'ВЫИГРЫШ ЗАЧИСЛЕН!',
-      payout: `+ ${formatMoney(payout)}`,
+      title: isExplicitOverride ? `ВЫИГРЫШ ЗАБРАН! +${totalWin} €` : 'ВЫИГРЫШ ЗАЧИСЛЕН!',
+      payout: `+ ${formatMoney(totalWin)}`,
       mult: formatMultiplier(lockedMult),
-      subtitle: 'Средства мгновенно зачислены на баланс',
+      subtitle: 'Средства зачислены на баланс',
       buttonText: 'НОВАЯ СТАВКА (SPACE)',
       buttonDisabled: false
     });
@@ -1488,7 +1637,7 @@
 
     postToMain('MUTE_UNITY_AUDIO');
     if (slotState.autoPlayEnabled) {
-      scheduleAutoPlayRestart(1500);
+      scheduleAutoPlayRestart(1200);
     }
     return true;
   }
@@ -1548,7 +1697,6 @@
           keyLower === 'ц' ||
           keyLower === 'ы'
         ) {
-          // Jump/roll in current lane without awarding money
           return;
         }
       }
@@ -1608,7 +1756,7 @@
       if (currentPipelineState === STATES.STARTING_RUN) {
         backgroundSceneRunning = false;
         enterRunningUnmasked();
-      } else {
+      } else if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
         backgroundSceneRunning = true;
         setBetArmedAttr(false);
         setMaskState({ masked: true, runActive: false });
@@ -1663,7 +1811,7 @@
       prepareNextUnityRun();
 
       if (slotState.autoPlayEnabled) {
-        scheduleAutoPlayRestart(1500);
+        scheduleAutoPlayRestart(1200);
       }
     }
   });
@@ -1683,13 +1831,17 @@
   globalThis.__subwaySlotController = {
     STATES,
     RISK_CONFIG,
+    TRACK_TRAVEL_MS,
+    LANE_GEOMETRY,
     formatMoney,
     getState: () => currentPipelineState,
     getPlayerLane: () => playerLane,
     getSlotState: () => ({ ...slotState, history: [...slotState.history] }),
     getCurrentMultiplier: () => currentMultiplier,
+    getTotalRunWin: () => computeTotalRunWin(Date.now()),
     getActiveTrackItems: () => [...activeTrackItems],
     spawnTrackItem,
+    onMultiplierPickedUp,
     triggerInGameCashout,
     startBetRun,
     cashOutRun,

@@ -10,7 +10,6 @@
   const UI_SOURCE = 'SUBWAY_SLOT_UI';
   const HOOKED_SYMBOL = Symbol('SUBWAY_SLOT_POKI_PROXY');
   const AUDIO_PATCHED_SYMBOL = Symbol('SUBWAY_SLOT_AUDIO_PATCHED');
-  const WEBGL_PATCHED_SYMBOL = Symbol('SUBWAY_SLOT_WEBGL_PATCHED');
 
   const trackedAudioContexts = new Set();
   const trackedGainNodes = new Set();
@@ -19,7 +18,6 @@
 
   let isRunning = false;
   let autoClickTimer = null;
-  let lastPixelCheckMs = 0;
   let lastOverlayEmitMs = 0;
 
   /**
@@ -79,8 +77,48 @@
   }
 
   /**
-   * Capture-phase Space blocker during active runs so Unity NEVER triggers Hoverboard
-   * or opens the "Need Hoverboards? You have: 0" pause popup.
+   * Pre-seed localStorage with ample hoverboards and coins before Unity initializes.
+   */
+  function seedInfiniteInventory() {
+    try {
+      const ls = window.localStorage;
+      if (!ls || typeof ls.setItem !== 'function') {
+        return;
+      }
+
+      const presetEntries = {
+        hoverboards: '99999',
+        coins: '999999',
+        subwaySurfers_hoverboards: '99999',
+        subwaySurfers_coins: '999999',
+        'subwaysurfers.hoverboards': '99999',
+        'subwaysurfers.coins': '999999'
+      };
+
+      for (const [k, v] of Object.entries(presetEntries)) {
+        ls.setItem(k, v);
+      }
+
+      if (typeof ls.length === 'number' && typeof ls.key === 'function') {
+        for (let i = 0; i < ls.length; i++) {
+          const key = ls.key(i);
+          if (!key) continue;
+          const lower = key.toLowerCase();
+          if (lower.includes('hoverboard') || lower.includes('skate')) {
+            ls.setItem(key, '99999');
+          } else if (lower.includes('coin') && !lower.includes('subwaySlot')) {
+            ls.setItem(key, '999999');
+          }
+        }
+      }
+    } catch (_) {
+      // Ignore storage restrictions
+    }
+  }
+
+  /**
+   * Highest-priority capture-phase Space blocker during active runs so Unity NEVER
+   * activates a hoverboard or opens "Need Hoverboards? You have: 0".
    */
   function isSpaceKeyEvent(e) {
     return Boolean(e && (e.code === 'Space' || e.key === ' ' || e.keyCode === 32 || e.which === 32));
@@ -94,23 +132,24 @@
       if (typeof e.preventDefault === 'function') {
         e.preventDefault();
       }
+      if (typeof e.stopPropagation === 'function') {
+        e.stopPropagation();
+      }
       if (typeof e.stopImmediatePropagation === 'function') {
         e.stopImmediatePropagation();
       }
+      return false;
     };
 
     for (const target of [window, document]) {
       if (target && typeof target.addEventListener === 'function') {
         for (const evtType of ['keydown', 'keypress', 'keyup']) {
-          target.addEventListener(evtType, handler, { capture: true });
+          target.addEventListener(evtType, handler, true);
         }
       }
     }
   }
 
-  /**
-   * Register a GainNode so it can be silenced instantly on cash-out or background scenes.
-   */
   function registerGainNode(gainNode) {
     if (!gainNode || !gainNode.gain) {
       return gainNode;
@@ -125,9 +164,6 @@
     return gainNode;
   }
 
-  /**
-   * Mute all Unity Web Audio contexts and tracked GainNodes immediately.
-   */
   function muteUnityAudio() {
     audioMuted = true;
     for (const gainNode of trackedGainNodes) {
@@ -150,9 +186,6 @@
     emitMainMessage('AUDIO_MUTED', { muted: true });
   }
 
-  /**
-   * Restore Unity Web Audio contexts and GainNodes when an active bet starts.
-   */
   function unmuteUnityAudio() {
     audioMuted = false;
     for (const gainNode of trackedGainNodes) {
@@ -173,9 +206,6 @@
     emitMainMessage('AUDIO_MUTED', { muted: false });
   }
 
-  /**
-   * Wrap AudioContext / webkitAudioContext constructors to track Unity audio graphs.
-   */
   function installWebAudioHook() {
     for (const ctorName of ['AudioContext', 'webkitAudioContext']) {
       const OriginalCtor = window[ctorName];
@@ -242,16 +272,10 @@
     }
   }
 
-  /**
-   * Locate the active Unity WebGL canvas element.
-   */
   function getGameCanvas() {
     return document.querySelector('#canvas, #unity-canvas, canvas');
   }
 
-  /**
-   * Create a KeyboardEvent marked isTrusted = false so ISOLATED UI listeners ignore synthetic skips.
-   */
   function createUnityKeyboardEvent(type, { key = ' ', code = 'Space', keyCode = 32 } = {}) {
     const evt = new KeyboardEvent(type, {
       key,
@@ -292,9 +316,6 @@
     }
   }
 
-  /**
-   * Dispatch a realistic Pointer + Mouse click sequence on the Unity canvas at normalized ratios.
-   */
   function dispatchCanvasClickAtRatio(canvas, ratioX, ratioY) {
     if (!canvas || typeof canvas.dispatchEvent !== 'function') {
       return;
@@ -352,24 +373,22 @@
     canvas.dispatchEvent(new MouseEvent('click', { ...baseInit, buttons: 0 }));
   }
 
-  /**
-   * Click the red "X" close button on the "Need Hoverboards?" popup (0.358, 0.252).
-   */
   function clickHoverboardClose(canvas = getGameCanvas()) {
     dispatchCanvasClickAtRatio(canvas, 0.358, 0.252);
   }
 
-  /**
-   * Click the green PLAY button at the bottom of the Score notebook (0.58, 0.89).
-   */
   function clickUnityPlayButton(canvas = getGameCanvas()) {
     dispatchCanvasClickAtRatio(canvas, 0.58, 0.89);
   }
 
   /**
-   * Advance Unity menus (Space when not running + click PLAY button).
+   * Advance Unity menus (Space only when isRunning === false + click PLAY button).
    */
   function sendSpaceToUnity() {
+    if (isRunning) {
+      return;
+    }
+
     const canvas = getGameCanvas();
     if (canvas && typeof canvas.focus === 'function') {
       try {
@@ -379,14 +398,12 @@
       }
     }
 
-    if (!isRunning) {
-      dispatchKeyEventToTargets('keydown', { key: ' ', code: 'Space', keyCode: 32 }, canvas);
-      setTimeout(() => {
-        if (!isRunning) {
-          dispatchKeyEventToTargets('keyup', { key: ' ', code: 'Space', keyCode: 32 }, getGameCanvas() || canvas);
-        }
-      }, 60);
-    }
+    dispatchKeyEventToTargets('keydown', { key: ' ', code: 'Space', keyCode: 32 }, canvas);
+    setTimeout(() => {
+      if (!isRunning) {
+        dispatchKeyEventToTargets('keyup', { key: ' ', code: 'Space', keyCode: 32 }, getGameCanvas() || canvas);
+      }
+    }, 60);
 
     clickUnityPlayButton(canvas);
   }
@@ -403,8 +420,8 @@
   }
 
   /**
-   * Background 350ms auto-clicker that clears "Need Hoverboards?" X and clicks PLAY
-   * so Unity never remains stuck on the Score / Yutani table.
+   * Menu recovery clicker: sends Space/PLAY at most once every 700ms ONLY when isRunning === false,
+   * and halts instantaneously on PokiSDK.gameplayStart().
    */
   function stopMenuAutoClicker() {
     if (autoClickTimer !== null) {
@@ -414,7 +431,7 @@
   }
 
   function startMenuAutoClicker() {
-    if (autoClickTimer !== null) {
+    if (isRunning || autoClickTimer !== null) {
       return;
     }
     autoClickTimer = setInterval(() => {
@@ -434,12 +451,9 @@
           dispatchKeyEventToTargets('keyup', { key: ' ', code: 'Space', keyCode: 32 }, getGameCanvas() || canvas);
         }
       }, 60);
-    }, 350);
+    }, 700);
   }
 
-  /**
-   * Called whenever WebGL pixel inspection, console logs, or UnityLoader detect a menu/pause screen.
-   */
   function onMenuOverlayDetected(reason) {
     const now = Date.now();
     if (isRunning) {
@@ -455,111 +469,7 @@
   }
 
   /**
-   * Inspect center WebGL pixel for Score notebook gray (#d8dad9) or Need Hoverboards red X.
-   */
-  function inspectWebGLFrame(gl) {
-    if (!gl || typeof gl.readPixels !== 'function') {
-      return null;
-    }
-    const now = Date.now();
-    if (now - lastPixelCheckMs < 120) {
-      return null;
-    }
-    lastPixelCheckMs = now;
-
-    const w = Number(gl.drawingBufferWidth) || 0;
-    const h = Number(gl.drawingBufferHeight) || 0;
-    if (w <= 0 || h <= 0) {
-      return null;
-    }
-
-    const buf = new Uint8Array(4);
-    try {
-      // Sample center of canvas for #d8dad9 Score notebook background
-      gl.readPixels(Math.floor(w * 0.5), Math.floor(h * 0.5), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      const [r, g, b, a] = buf;
-      if (
-        a >= 240 &&
-        r >= 202 &&
-        r <= 230 &&
-        g >= 204 &&
-        g <= 232 &&
-        b >= 203 &&
-        b <= 231 &&
-        Math.abs(r - g) <= 10 &&
-        Math.abs(g - b) <= 10
-      ) {
-        onMenuOverlayDetected('webgl_score_notebook');
-        return 'score_notebook';
-      }
-
-      // Sample Need Hoverboards red X button (WebGL Y is bottom-up: 1 - 0.252 = 0.748)
-      gl.readPixels(Math.floor(w * 0.358), Math.floor(h * 0.748), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      const [xr, xg, xb, xa] = buf;
-      if (xa >= 240 && xr >= 195 && xg <= 75 && xb <= 75) {
-        onMenuOverlayDetected('webgl_hoverboard_popup');
-        return 'hoverboard_popup';
-      }
-    } catch (_) {
-      // Ignore WebGL readPixels context-lost errors
-    }
-    return null;
-  }
-
-  /**
-   * Force preserveDrawingBuffer: true on WebGL contexts and hook clear/drawElements for pixel detection.
-   */
-  function installWebGLHooks() {
-    const CanvasProto = window.HTMLCanvasElement && window.HTMLCanvasElement.prototype;
-    if (CanvasProto && typeof CanvasProto.getContext === 'function' && !CanvasProto.getContext[WEBGL_PATCHED_SYMBOL]) {
-      const origGetContext = CanvasProto.getContext;
-      const wrappedGetContext = function (contextType, contextAttributes, ...rest) {
-        if (
-          typeof contextType === 'string' &&
-          (contextType === 'webgl' || contextType === 'webgl2' || contextType === 'experimental-webgl')
-        ) {
-          const mergedAttrs = Object.assign({}, contextAttributes || {}, {
-            preserveDrawingBuffer: true
-          });
-          return origGetContext.call(this, contextType, mergedAttrs, ...rest);
-        }
-        return origGetContext.call(this, contextType, contextAttributes, ...rest);
-      };
-      wrappedGetContext[WEBGL_PATCHED_SYMBOL] = true;
-      try {
-        CanvasProto.getContext = wrappedGetContext;
-      } catch (_) {
-        // Ignore if non-writable
-      }
-    }
-
-    for (const ctorName of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
-      const Ctor = window[ctorName];
-      const proto = Ctor && Ctor.prototype;
-      if (!proto) {
-        continue;
-      }
-      for (const methodName of ['clear', 'drawElements']) {
-        const origMethod = proto[methodName];
-        if (typeof origMethod === 'function' && !origMethod[WEBGL_PATCHED_SYMBOL]) {
-          const wrappedMethod = function (...args) {
-            const res = origMethod.apply(this, args);
-            inspectWebGLFrame(this);
-            return res;
-          };
-          wrappedMethod[WEBGL_PATCHED_SYMBOL] = true;
-          try {
-            proto[methodName] = wrappedMethod;
-          } catch (_) {
-            // Ignore non-writable
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * Intercept console.log and window.UnityLoader to catch Unity pause/gameover signals.
+   * Lightweight console.log and UnityLoader hooks (zero WebGL GPU stall overhead).
    */
   function installConsoleAndUnityLoaderHooks() {
     if (typeof console !== 'undefined' && typeof console.log === 'function' && !console.log[HOOKED_SYMBOL]) {
@@ -631,9 +541,6 @@
     }
   }
 
-  /**
-   * Build wrapped method implementations for PokiSDK lifecycle & ad-break hooks.
-   */
   function buildMethodHook(prop, originalFn, targetObj) {
     switch (prop) {
       case 'commercialBreak':
@@ -800,7 +707,6 @@
 
   window.__subwaySlotSendSpaceToUnity = sendSpaceToUnity;
   window.__subwaySlotClickHoverboardClose = clickHoverboardClose;
-  window.__subwaySlotInspectWebGL = inspectWebGLFrame;
   window.__subwaySlotIsRunning = () => isRunning;
   window.__subwaySlotAudioControl = {
     mute: muteUnityAudio,
@@ -809,9 +715,9 @@
   };
 
   applyInitialIdleMask();
+  seedInfiniteInventory();
   installSpaceBlocker();
   installWebAudioHook();
-  installWebGLHooks();
   installConsoleAndUnityLoaderHooks();
   installPokiSdkTrap();
 })();

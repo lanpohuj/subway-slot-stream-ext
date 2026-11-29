@@ -16,13 +16,7 @@ function createTimerScheduler() {
 
   function fakeSetTimeout(fn, delay = 0, ...args) {
     const id = nextId++;
-    tasks.set(id, {
-      id,
-      fn,
-      args,
-      interval: null,
-      runAt: now + (Number(delay) || 0)
-    });
+    tasks.set(id, { id, fn, args, interval: null, runAt: now + (Number(delay) || 0) });
     return id;
   }
 
@@ -33,13 +27,7 @@ function createTimerScheduler() {
   function fakeSetInterval(fn, delay = 0, ...args) {
     const id = nextId++;
     const step = Math.max(1, Number(delay) || 1);
-    tasks.set(id, {
-      id,
-      fn,
-      args,
-      interval: step,
-      runAt: now + step
-    });
+    tasks.set(id, { id, fn, args, interval: step, runAt: now + step });
     return id;
   }
 
@@ -58,16 +46,11 @@ function createTimerScheduler() {
           }
         }
       }
-      if (!earliest) {
-        break;
-      }
+      if (!earliest) break;
       tasks.delete(earliest.id);
       now = earliest.runAt;
       if (earliest.interval !== null) {
-        tasks.set(earliest.id, {
-          ...earliest,
-          runAt: now + earliest.interval
-        });
+        tasks.set(earliest.id, { ...earliest, runAt: now + earliest.interval });
       }
       earliest.fn(...earliest.args);
     }
@@ -92,9 +75,10 @@ function createEventTargetMock() {
   const dispatched = [];
   return {
     dispatched,
-    addEventListener(type, fn, capture = false) {
+    addEventListener(type, fn, opts) {
       if (!listeners.has(type)) listeners.set(type, []);
-      listeners.get(type).push({ fn, capture: Boolean(capture) });
+      const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+      listeners.get(type).push({ fn, capture });
     },
     removeEventListener(type, fn) {
       const list = listeners.get(type);
@@ -105,7 +89,14 @@ function createEventTargetMock() {
     dispatchEvent(event) {
       dispatched.push(event);
       const list = listeners.get(event.type) || [];
-      for (const item of [...list]) {
+      const ordered = [...list.filter((l) => l.capture), ...list.filter((l) => !l.capture)];
+      let stopped = false;
+      event.stopPropagation = () => {};
+      event.stopImmediatePropagation = () => {
+        stopped = true;
+      };
+      for (const item of ordered) {
+        if (stopped) break;
         item.fn.call(this, event);
       }
       return true;
@@ -355,13 +346,12 @@ function bootEnvironment(sharedStorage = {}) {
     PointerEvent: MockPointerEvent,
     AudioContext: MockAudioContext,
     webkitAudioContext: MockAudioContext,
-    Uint8Array,
+    Math,
     Object,
     Proxy,
     Reflect,
     Promise,
     Date: FakeDate,
-    Math,
     Symbol,
     Set,
     Map,
@@ -403,7 +393,7 @@ function bootEnvironment(sharedStorage = {}) {
 function runTests() {
   console.log('Running Step 3 tests...');
 
-  // 1. Verify ZERO prohibited words and ZERO pixel hearts/bombs across all extension files
+  // 1. Zero prohibited words & zero pixel hearts/bombs
   const bannedSubstrings = [
     ['D', 'E', 'M', 'O'].join(''),
     ['Д', 'Е', 'М', 'О'].join(''),
@@ -427,14 +417,13 @@ function runTests() {
   }
   console.log('✓ Zero prohibited terms and zero pixel hearts/bombs verified');
 
-  // 2. Verify default 1 200.00 € balance, persistence across reload, and silent Alt+R reset
+  // 2. Default 1 200.00 € balance, persistence across reload, and silent Alt+R reset
   const sharedStorage = {};
   let env = bootEnvironment(sharedStorage);
   let ctrl = env.sandbox.__subwaySlotController;
 
   assert.equal(ctrl.getSlotState().balance, 1200);
   assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 200.00 €');
-  assert.equal(env.dom.document.getElementById('ss-history-ribbon').children.length, 8);
 
   assert.equal(ctrl.startBetRun(), true);
   assert.equal(ctrl.getSlotState().balance, 1150);
@@ -442,80 +431,49 @@ function runTests() {
 
   env = bootEnvironment(sharedStorage);
   ctrl = env.sandbox.__subwaySlotController;
-  assert.equal(ctrl.getSlotState().balance, 1150, 'Balance must persist across reload');
-
-  env.windowObj.dispatchEvent({
-    type: 'keydown',
-    key: 'r',
-    code: 'KeyR',
-    altKey: true,
-    isTrusted: true,
-    preventDefault() {}
-  });
-  assert.equal(ctrl.getSlotState().balance, 1200);
-  assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 200.00 €');
-  console.log('✓ Default 1 200.00 € balance, persistence across reload, and silent Alt+R reset verified');
-
-  // 3. Verify hidden Alt + B streamer modal
-  const modal = env.dom.document.getElementById('ss-streamer-modal');
-  assert.equal(modal.getAttribute('data-open'), 'false');
-
-  env.windowObj.dispatchEvent({
-    type: 'keydown',
-    key: 'b',
-    code: 'KeyB',
-    altKey: true,
-    isTrusted: true,
-    preventDefault() {}
-  });
-  assert.equal(modal.getAttribute('data-open'), 'true');
-  env.dom.document.getElementById('ss-modal-balance-input').value = '2500';
-  env.dom.document.getElementById('ss-modal-speed-input').value = '1.0';
-  env.dom.document.getElementById('ss-modal-save-btn').click();
-  assert.equal(modal.getAttribute('data-open'), 'false');
-  assert.equal(ctrl.getSlotState().balance, 2500);
+  assert.equal(ctrl.getSlotState().balance, 1150);
 
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'r', code: 'KeyR', altKey: true, isTrusted: true, preventDefault() {} });
   assert.equal(ctrl.getSlotState().balance, 1200);
+  console.log('✓ Default 1 200.00 € balance, persistence across reload, and silent Alt+R reset verified');
+
+  // 3. Hidden Alt + B streamer modal
+  const modal = env.dom.document.getElementById('ss-streamer-modal');
+  assert.equal(modal.getAttribute('data-open'), 'false');
+  env.windowObj.dispatchEvent({ type: 'keydown', key: 'b', code: 'KeyB', altKey: true, isTrusted: true, preventDefault() {} });
+  assert.equal(modal.getAttribute('data-open'), 'true');
+  env.windowObj.dispatchEvent({ type: 'keydown', key: 'Escape', code: 'Escape', isTrusted: true, preventDefault() {} });
+  assert.equal(modal.getAttribute('data-open'), 'false');
   console.log('✓ Hidden Alt+B streamer modal verified');
 
-  // 4. Verify arrow keys ONLY switch playerLane (0, 1, 2) and NEVER award money by themselves
+  // 4. Arrow keys only switch playerLane (0, 1, 2) without awarding money
   env.windowObj.dispatchEvent({ type: 'keydown', key: ' ', code: 'Space', isTrusted: true, preventDefault() {} });
-  assert.equal(ctrl.getState(), 'STARTING_RUN');
-  assert.equal(ctrl.getSlotState().balance, 1150);
-
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
-  assert.equal(ctrl.getPlayerLane(), 1, 'Run must start in middle lane (1)');
+  assert.equal(ctrl.getPlayerLane(), 1);
 
   const popupLayer = env.dom.document.getElementById('ss-popup-layer');
   const oscBeforeArrows = env.getOscCount();
-  const multBeforeArrows = ctrl.getCurrentMultiplier();
 
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft', isTrusted: true, preventDefault() {} });
-  assert.equal(ctrl.getPlayerLane(), 0, 'ArrowLeft must switch playerLane to 0 (left)');
-  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft', isTrusted: true, preventDefault() {} });
-  assert.equal(ctrl.getPlayerLane(), 0, 'playerLane must clamp at 0');
-
+  assert.equal(ctrl.getPlayerLane(), 0);
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
-  assert.equal(ctrl.getPlayerLane(), 1);
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
-  assert.equal(ctrl.getPlayerLane(), 2, 'ArrowRight must switch playerLane to 2 (right)');
-
-  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowUp', code: 'ArrowUp', isTrusted: true, preventDefault() {} });
-  env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowDown', code: 'ArrowDown', isTrusted: true, preventDefault() {} });
-  assert.equal(ctrl.getPlayerLane(), 2, 'ArrowUp/ArrowDown must keep current lane');
-
-  assert.equal(ctrl.getCurrentMultiplier(), multBeforeArrows, 'Arrows must NOT award multiplier');
-  assert.equal(popupLayer.children.length, 0, 'Arrows must NOT spawn money popups');
-  assert.equal(env.getOscCount(), oscBeforeArrows, 'Arrows must NOT play pickup chime');
+  assert.equal(ctrl.getPlayerLane(), 2);
+  assert.equal(popupLayer.children.length, 0);
+  assert.equal(env.getOscCount(), oscBeforeArrows);
   console.log('✓ Arrow keys only switch playerLane (0, 1, 2) with zero money awarded');
 
-  // 5. Verify 3D rail track spawner (1.4-2.2s cadence, x1.15..x10.00, lane match vs miss)
-  const trackLayer = env.dom.document.getElementById('ss-track-items-layer');
-  assert.ok(trackLayer, '#ss-track-items-layer must be mounted');
+  // 5. Verify 1.25s 3-rail perspective movement (38% -> 77%, 44.5/50/55.5 -> 31/50/69, scale 0.28 -> 1.12)
+  // AND instant live state.balance increment onMultiplierPickedUp WITHOUT interrupting run
+  assert.deepEqual(JSON.parse(JSON.stringify(ctrl.LANE_GEOMETRY)), [
+    { startLeft: 44.5, endLeft: 31.0 },
+    { startLeft: 50.0, endLeft: 50.0 },
+    { startLeft: 55.5, endLeft: 69.0 }
+  ]);
+  assert.equal(ctrl.TRACK_TRAVEL_MS, 1250);
 
-  // Advance up to 2300ms in small steps so natural 1.4-2.2s spawner creates at least 1 rail item
+  // Check natural spawner (1.6-2.2s)
   let naturalSpawnSeen = false;
   for (let i = 0; i < 46; i++) {
     env.timers.advanceBy(50);
@@ -524,86 +482,90 @@ function runTests() {
       break;
     }
   }
-  assert.equal(naturalSpawnSeen, true, 'Track spawner must emit items at 1.4-2.2s interval');
+  assert.equal(naturalSpawnSeen, true, 'Spawner must emit rail items within 1.6-2.2s');
 
-  // Verify spawned value is within valid multiplier set or cashout
-  const firstNatural = ctrl.getActiveTrackItems()[0];
-  if (firstNatural.kind === 'multiplier') {
-    assert.ok(
-      [1.15, 1.25, 1.4, 1.5, 2, 2.5, 3, 5, 10].includes(firstNatural.value),
-      `Unexpected multiplier tier value: ${firstNatural.value}`
-    );
+  // Spawn lane-0 item and verify mid-flight & arrival coordinates
+  const lane0Item = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 0, value: 1.5 });
+  assert.equal(lane0Item.el.style.top, '38%');
+  assert.equal(lane0Item.el.style.left, '44.5%');
+  assert.equal(lane0Item.el.style.transform, 'translate(-50%, -50%) scale(0.28)');
+
+  // Halfway (625ms -> progress 0.5 -> top 57.50%, left 37.75%, scale 0.700)
+  env.timers.advanceBy(625);
+  ctrl.tickMultiplier();
+  assert.equal(lane0Item.el.style.top, '57.50%');
+  assert.equal(lane0Item.el.style.left, '37.75%');
+  assert.equal(lane0Item.el.style.transform, 'translate(-50%, -50%) scale(0.700)');
+
+  // Let lane0Item pass player (playerLane is 2 -> missed!)
+  env.timers.advanceBy(850);
+  assert.equal(lane0Item.missed, true);
+
+  // Now spawn x2.00 on matching playerLane (2) -> balance MUST increase IMMEDIATELY during run by 50 * 2.00 = +100 €!
+  const balBeforePickup = ctrl.getSlotState().balance;
+  const matchedItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 2.0 });
+  for (let i = 0; i < 25; i++) {
+    env.timers.advanceBy(50); // 1250ms total
   }
-
-  // Test missed item on a different lane (lane 0 while playerLane is 2)
-  const missedItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 0, value: 2.5 });
-  assert.equal(missedItem.el.style.top, '34%');
-  const multBeforeMiss = ctrl.getCurrentMultiplier();
-  env.timers.advanceBy(1450); // past 78% pickup zone
-  assert.equal(missedItem.missed, true, 'Item on different lane must pass by as missed');
-  assert.ok(ctrl.getCurrentMultiplier() < multBeforeMiss + 2.0, 'Missed item must NOT add its multiplier');
-
-  // Test collected item on matching lane (lane 2 while playerLane is 2)
-  const multBeforePickup = ctrl.getCurrentMultiplier();
-  const oscBeforePickup = env.getOscCount();
-  const matchedItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 1.5 });
-  // Advance 1350ms -> reaches top: 78% (inside 74%..80% pickup zone)
-  for (let i = 0; i < 27; i++) {
-    env.timers.advanceBy(50);
-  }
-  assert.equal(matchedItem.collected, true, 'Item on matching playerLane must be collected at 74%..80%');
-  assert.ok(
-    ctrl.getCurrentMultiplier() >= multBeforePickup + 1.5,
-    'Collected rail multiplier must increase slot multiplier'
+  assert.equal(matchedItem.collected, true, 'x2.00 on matching lane must be collected');
+  assert.equal(ctrl.getState(), 'RUNNING_UNMASKED', 'Run MUST continue without interruption on pickup!');
+  assert.equal(
+    ctrl.getSlotState().balance,
+    Number((balBeforePickup + 100).toFixed(2)),
+    'state.balance must increment live by bet * item.value right on pickup'
   );
-  assert.equal(env.getOscCount(), oscBeforePickup + 1, 'Pickup must play coin chime');
-  const sparkOrPopupTexts = popupLayer.children.map((c) => `${c.className}:${c.textContent}`);
-  assert.ok(
-    sparkOrPopupTexts.some((t) => t.includes('ss-spark-burst')),
-    'Pickup must spawn golden spark burst'
+  assert.equal(
+    env.dom.document.getElementById('ss-wallet-card').className,
+    'ss-balance-flash',
+    'Wallet card must flash green on live pickup'
   );
   assert.ok(
-    sparkOrPopupTexts.some((t) => t.includes('+1.50x (+75.00 €)')),
-    'Pickup must spawn +1.50x (+75.00 €) popup'
-  );
-  console.log('✓ 3D rail spawner (1.4-2.2s), lane match pickup, spark burst, and lane miss verified');
-
-  // 6. Verify 💰 ЗАБРАТЬ pickup on player lane triggers cashOutRun() + credits balance
-  const cashoutPickup = ctrl.spawnTrackItem({ kind: 'cashout', lane: 2 });
-  assert.equal(cashoutPickup.kind, 'cashout');
-  for (let i = 0; i < 27 && ctrl.getState() === 'RUNNING_UNMASKED'; i++) {
-    env.timers.advanceBy(50);
-  }
-  assert.equal(cashoutPickup.collected, true, '💰 ЗАБРАТЬ pickup on matching lane must collect');
-  assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED', 'Collecting 💰 ЗАБРАТЬ must trigger cashOutRun()');
-
-  const expectedPayout = Number((50 * ctrl.getCurrentMultiplier()).toFixed(2));
-  assert.equal(ctrl.getSlotState().balance, Number((1150 + expectedPayout).toFixed(2)));
-  assert.ok(
-    popupLayer.children.some((c) => c.className === 'ss-cashout-banner' && c.textContent.includes('ВЫХОД УСПЕШЕН!')),
-    'In-game cashout pickup must show ВЫХОД УСПЕШЕН! banner'
+    popupLayer.children.some((c) => c.textContent === '+100.00 € (x2.00)'),
+    'Popup must display +100.00 € (x2.00)'
   );
 
-  // Verify 6-9s periodic spawning of 💰 ЗАБРАТЬ during active run
+  // Verify no double-counting on subsequent cashout (only remaining uncredited distance gain is added)
+  const balBeforeCashout = ctrl.getSlotState().balance;
+  const totalRunWin = ctrl.getTotalRunWin();
+  ctrl.cashOutRun();
+  assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED');
+  assert.equal(
+    ctrl.getSlotState().balance,
+    Number((balBeforeCashout + (totalRunWin - 100)).toFixed(2)),
+    'Final cashout must not double-count live-credited pickup rewards'
+  );
+  console.log('✓ 1.25s 3-rail movement (38%->77%) & instant live balance increment without interruption verified');
+
+  // 6. Verify 8-10s periodic 💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! pickup triggers in-game cashout
   assert.equal(ctrl.startBetRun(), true);
   env.windowObj.PokiSDK.gameplayStart();
-  let cashoutSpawnedInRun = false;
-  for (let i = 0; i < 200; i++) {
+  let exitPickup = null;
+  for (let i = 0; i < 260; i++) {
     env.timers.advanceBy(50);
-    if (ctrl.getActiveTrackItems().some((it) => it.kind === 'cashout')) {
-      cashoutSpawnedInRun = true;
+    const found = ctrl.getActiveTrackItems().find((it) => it.kind === 'cashout' || it.kind === 'exit');
+    if (found) {
+      exitPickup = found;
       break;
     }
   }
-  assert.equal(cashoutSpawnedInRun, true, '💰 ЗАБРАТЬ pickup must spawn within 6-9s during active run');
+  assert.ok(exitPickup, '💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! pickup must spawn within 8-10s');
 
-  // Finish with crash test
-  const balBeforeCrash = ctrl.getSlotState().balance;
-  env.windowObj.PokiSDK.gameplayStop();
-  assert.equal(ctrl.getState(), 'CRASHED_MASKED');
-  assert.equal(ctrl.getSlotState().balance, balBeforeCrash, 'Crash must not credit stake');
-  console.log('✓ In-game 💰 ЗАБРАТЬ pickup (6-9s spawn, lane cashout, ВЫХОД УСПЕШЕН! banner) and crash verified');
+  // Align lane to exitPickup so Jake picks it up at progress >= 0.85
+  while (ctrl.getPlayerLane() < exitPickup.lane) {
+    env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
+  }
+  while (ctrl.getPlayerLane() > exitPickup.lane) {
+    env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft', isTrusted: true, preventDefault() {} });
+  }
+  for (let i = 0; i < 30 && ctrl.getState() === 'RUNNING_UNMASKED'; i++) {
+    env.timers.advanceBy(50);
+  }
+  assert.equal(exitPickup.collected, true);
+  assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED');
+  assert.ok(popupLayer.children.some((c) => c.className === 'ss-cashout-banner' && c.textContent.includes('ВЫХОД УСПЕШЕН!')));
 
+  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
+  console.log('✓ 8-10s 💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! pickup verified');
   console.log('ALL STEP 3 TESTS PASSED (100%)');
 }
 

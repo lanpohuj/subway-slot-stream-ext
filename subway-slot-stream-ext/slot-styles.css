@@ -181,6 +181,14 @@ html.ss-run-active #ss-live-multiplier {
   background: linear-gradient(135deg, rgba(30, 41, 59, 0.96) 0%, rgba(15, 23, 42, 0.98) 100%);
   border: 1px solid rgba(245, 158, 11, 0.45);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  transition: transform 180ms ease, box-shadow 220ms ease, border-color 220ms ease;
+}
+
+#ss-wallet-card.ss-balance-flash {
+  border-color: #34d399;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.35) 0%, rgba(6, 78, 59, 0.96) 100%);
+  box-shadow: 0 0 26px rgba(52, 211, 153, 0.75);
+  transform: scale(1.06);
 }
 
 .ss-wallet-icon {
@@ -199,20 +207,25 @@ html.ss-run-active #ss-live-multiplier {
   white-space: nowrap;
 }
 
-/* Top-Right Native HIGH SCORE Avatar Shield */
-#ss-highscore-shield {
+#ss-wallet-card.ss-balance-flash #ss-balance-value {
+  color: #6ee7b7;
+}
+
+/* Top-Right Full Coverage Shield (175x175) over Jake's Portrait & 487 Score */
+#ss-right-stats-shield {
   position: fixed;
-  top: 114px;
-  right: 10px;
-  width: 256px;
-  min-height: 82px;
+  top: 112px;
+  right: 0;
+  width: 175px;
+  height: 175px;
   z-index: 99998;
-  padding: 10px 14px;
+  padding: 12px;
   box-sizing: border-box;
-  border-radius: 12px;
-  background: linear-gradient(145deg, rgba(9, 13, 22, 0.97) 0%, rgba(15, 23, 42, 0.98) 100%);
-  border: 1px solid rgba(245, 158, 11, 0.5);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  border-bottom-left-radius: 16px;
+  background: linear-gradient(165deg, #090d16 0%, #0f172a 75%, #1e293b 100%);
+  border-left: 2px solid rgba(245, 158, 11, 0.55);
+  border-bottom: 2px solid rgba(245, 158, 11, 0.55);
+  box-shadow: -8px 10px 28px rgba(0, 0, 0, 0.75);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -226,30 +239,42 @@ html.ss-run-active #ss-live-multiplier {
 .ss-shield-text {
   font-size: 11px;
   font-weight: 900;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.06em;
   color: #fbbf24;
   text-transform: uppercase;
-  white-space: nowrap;
+  line-height: 1.2;
 }
 
-.ss-shield-subrow {
+.ss-shield-rtp {
+  font-size: 11px;
+  font-weight: 800;
+  color: #34d399;
+  letter-spacing: 0.04em;
+}
+
+.ss-shield-top-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ss-shield-top-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-}
-
-.ss-shield-status {
-  font-size: 10px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  font-size: 11px;
   font-weight: 800;
-  color: #34d399;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+  color: #e2e8f0;
 }
 
 .ss-shield-sparkline {
-  width: 110px;
-  height: 28px;
+  width: 100%;
+  height: 26px;
   display: block;
 }
 
@@ -577,9 +602,9 @@ html.ss-mask-menus #ss-casino-curtain {
 
 .ss-track-item {
   position: absolute;
-  top: 34%;
+  top: 38%;
   left: 50%;
-  transform: translate(-50%, -50%) scale(0.32);
+  transform: translate(-50%, -50%) scale(0.28);
   transform-style: preserve-3d;
   display: flex;
   flex-direction: column;
@@ -590,40 +615,40 @@ html.ss-mask-menus #ss-casino-curtain {
 }
 
 .ss-track-token {
-  min-width: 78px;
-  height: 78px;
+  min-width: 80px;
+  height: 80px;
   padding: 0 14px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   font-family: "Inter", system-ui, -apple-system, sans-serif;
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 900;
   font-variant-numeric: tabular-nums;
   color: #ffffff;
-  border: 4px solid #fde047;
+  border: 4px solid #ffffff;
   box-shadow:
-    inset 0 4px 10px rgba(255, 255, 255, 0.55),
-    inset 0 -6px 12px rgba(0, 0, 0, 0.45),
-    0 8px 22px rgba(245, 158, 11, 0.6);
-  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.75);
-  animation: ssTokenFloat 1.1s ease-in-out infinite alternate;
+    inset 0 5px 12px rgba(255, 255, 255, 0.65),
+    inset 0 -6px 12px rgba(0, 0, 0, 0.48),
+    0 8px 24px rgba(245, 158, 11, 0.68);
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.85);
+  animation: ssTokenFloat 1.05s ease-in-out infinite alternate;
 }
 
 .ss-item-common .ss-track-token {
-  background: radial-gradient(circle at 32% 28%, #fde047 0%, #f59e0b 52%, #15803d 100%);
-  border-color: #fef08a;
+  background: radial-gradient(circle at 32% 28%, #fef08a 0%, #f59e0b 55%, #b45309 100%);
+  border-color: #ffffff;
 }
 
 .ss-item-rare .ss-track-token {
   border-radius: 18px;
   transform: rotate(45deg);
   background: linear-gradient(135deg, #38bdf8 0%, #6366f1 55%, #a855f7 100%);
-  border-color: #bae6fd;
+  border-color: #fde047;
   box-shadow:
-    inset 0 4px 10px rgba(255, 255, 255, 0.5),
-    0 8px 26px rgba(99, 102, 241, 0.75);
+    inset 0 4px 10px rgba(255, 255, 255, 0.55),
+    0 8px 26px rgba(99, 102, 241, 0.78);
 }
 
 .ss-item-rare .ss-track-token-label {
@@ -631,42 +656,57 @@ html.ss-mask-menus #ss-casino-curtain {
 }
 
 .ss-item-jackpot .ss-track-token {
-  min-width: 90px;
-  height: 90px;
+  min-width: 92px;
+  height: 92px;
   border-radius: 22px;
   background: radial-gradient(circle at 35% 30%, #fda4af 0%, #ef4444 48%, #991b1b 100%);
   border-color: #fde047;
   box-shadow:
-    inset 0 4px 12px rgba(255, 255, 255, 0.6),
-    0 0 34px rgba(239, 68, 68, 0.85),
-    0 0 18px rgba(251, 191, 36, 0.85);
+    inset 0 4px 12px rgba(255, 255, 255, 0.65),
+    0 0 34px rgba(239, 68, 68, 0.88),
+    0 0 18px rgba(251, 191, 36, 0.88);
 }
 
-.ss-item-cashout {
+.ss-item-cashout,
+.ss-item-exit {
   pointer-events: auto;
   cursor: pointer;
 }
 
 .ss-item-cashout .ss-track-token {
-  min-width: 148px;
-  height: 62px;
-  border-radius: 18px;
+  min-width: 152px;
+  height: 64px;
+  border-radius: 20px;
   padding: 0 16px;
-  font-size: 14px;
+  font-size: 15px;
   letter-spacing: 0.03em;
-  background: linear-gradient(135deg, #34d399 0%, #10b981 48%, #047857 100%);
-  border: 3px solid #bbf7d0;
+  background: linear-gradient(135deg, #fde047 0%, #f59e0b 52%, #b45309 100%);
+  border: 4px solid #ffffff;
   box-shadow:
-    inset 0 3px 10px rgba(255, 255, 255, 0.55),
-    0 0 28px rgba(16, 185, 129, 0.85);
+    inset 0 4px 10px rgba(255, 255, 255, 0.6),
+    0 0 30px rgba(251, 191, 36, 0.9);
+}
+
+.ss-item-exit .ss-track-token {
+  min-width: 146px;
+  height: 64px;
+  border-radius: 20px;
+  padding: 0 16px;
+  font-size: 15px;
+  letter-spacing: 0.03em;
+  background: linear-gradient(135deg, #34d399 0%, #10b981 52%, #047857 100%);
+  border: 4px solid #ffffff;
+  box-shadow:
+    inset 0 4px 10px rgba(255, 255, 255, 0.6),
+    0 0 30px rgba(16, 185, 129, 0.9);
 }
 
 .ss-track-shadow {
-  width: 54px;
+  width: 58px;
   height: 12px;
   margin-top: 6px;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.48);
+  background: rgba(0, 0, 0, 0.52);
   filter: blur(2px);
 }
 
@@ -677,34 +717,6 @@ html.ss-mask-menus #ss-casino-curtain {
   100% {
     filter: brightness(1.16);
   }
-}
-
-/* Interactive Side Booster Bubble */
-#ss-side-cashout-bubble {
-  position: fixed;
-  left: 26px;
-  top: 54%;
-  transform: translateY(-50%);
-  z-index: 99997;
-  display: none;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 18px;
-  border-radius: 999px;
-  border: 3px solid #bbf7d0;
-  background: linear-gradient(135deg, #34d399 0%, #059669 100%);
-  color: #ffffff;
-  font-family: "Inter", system-ui, -apple-system, sans-serif;
-  font-size: 14px;
-  font-weight: 900;
-  letter-spacing: 0.03em;
-  box-shadow: 0 10px 28px rgba(16, 185, 129, 0.55), inset 0 2px 8px rgba(255, 255, 255, 0.45);
-  pointer-events: auto;
-  cursor: pointer;
-}
-
-html.ss-run-active:not(.ss-mask-menus) #ss-side-cashout-bubble {
-  display: inline-flex;
 }
 
 /* 3D Pickup Popups & Spark Bursts above Jake */
