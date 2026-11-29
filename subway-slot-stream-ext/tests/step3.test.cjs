@@ -53,6 +53,12 @@ function createTimerScheduler() {
   return {
     fakeSetTimeout,
     fakeClearTimeout,
+    fakeSetInterval(fn, delay = 0, ...args) {
+      return fakeSetTimeout(fn, delay, ...args);
+    },
+    fakeClearInterval(id) {
+      fakeClearTimeout(id);
+    },
     advanceBy,
     advanceClockOnly(ms) {
       now += ms;
@@ -188,6 +194,9 @@ function createDomMock() {
     documentElement,
     body,
     createElement,
+    createElementNS(_ns, tagName) {
+      return createElement(tagName);
+    },
     getElementById(id) {
       return elementsById.get(id) || null;
     },
@@ -340,8 +349,11 @@ function bootEnvironment(sharedStorage = {}) {
     String,
     Boolean,
     Array,
+    Uint8Array,
     setTimeout: timers.fakeSetTimeout,
     clearTimeout: timers.fakeClearTimeout,
+    setInterval: timers.fakeSetInterval,
+    clearInterval: timers.fakeClearInterval,
     console
   };
   sandbox.self = windowObj;

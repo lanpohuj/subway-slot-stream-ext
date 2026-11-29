@@ -1,7 +1,6 @@
-/* Step 3 Licensed Casino Crash-Slot HUD, Curtain, Bet Deck & 3D Popups */
+/* Step 3+ Licensed Casino Crash-Slot HUD, Translucent Glass Curtain, Shield & Auto-Bot */
 
 html.ss-mask-menus canvas {
-  opacity: 0 !important;
   pointer-events: none !important;
 }
 
@@ -200,7 +199,61 @@ html.ss-run-active #ss-live-multiplier {
   white-space: nowrap;
 }
 
-/* Round Curtain (IDLE / WIN / CRASH) */
+/* Top-Right Native HIGH SCORE Avatar Shield */
+#ss-highscore-shield {
+  position: fixed;
+  top: 114px;
+  right: 10px;
+  width: 256px;
+  min-height: 82px;
+  z-index: 99998;
+  padding: 10px 14px;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: linear-gradient(145deg, rgba(9, 13, 22, 0.97) 0%, rgba(15, 23, 42, 0.98) 100%);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #f8fafc;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.ss-shield-text {
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  color: #fbbf24;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.ss-shield-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ss-shield-status {
+  font-size: 10px;
+  font-weight: 800;
+  color: #34d399;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.ss-shield-sparkline {
+  width: 110px;
+  height: 28px;
+  display: block;
+}
+
+/* Round Curtain (Translucent Blurred Glass Over Live 3D Game) */
 #ss-casino-curtain {
   position: fixed;
   top: 112px;
@@ -215,7 +268,9 @@ html.ss-run-active #ss-live-multiplier {
   gap: 12px;
   padding: 24px;
   box-sizing: border-box;
-  background: radial-gradient(circle at 50% 45%, rgba(30, 41, 59, 0.96) 0%, rgba(9, 13, 22, 0.99) 76%);
+  background: rgba(9, 13, 22, 0.28) !important;
+  backdrop-filter: blur(5px) !important;
+  -webkit-backdrop-filter: blur(5px) !important;
   color: #f8fafc;
   font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   opacity: 0;
@@ -230,22 +285,22 @@ html.ss-run-active #ss-live-multiplier {
   width: min(490px, 92vw);
   height: 310px;
   border-radius: 22px;
-  background: linear-gradient(160deg, rgba(30, 41, 59, 0.95) 0%, rgba(15, 23, 42, 0.98) 100%);
-  border: 2px solid rgba(245, 158, 11, 0.45);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), 0 0 40px rgba(245, 158, 11, 0.16);
+  background: linear-gradient(160deg, rgba(15, 23, 42, 0.92) 0%, rgba(9, 13, 22, 0.95) 100%);
+  border: 2px solid rgba(245, 158, 11, 0.55);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), 0 0 40px rgba(245, 158, 11, 0.2);
   z-index: -1;
 }
 
 #ss-casino-curtain[data-curtain-mode="win"]::before {
-  border-color: rgba(251, 191, 36, 0.85);
-  background: linear-gradient(160deg, rgba(66, 32, 6, 0.92) 0%, rgba(15, 23, 42, 0.98) 100%);
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.7), 0 0 55px rgba(251, 191, 36, 0.32);
+  border-color: rgba(251, 191, 36, 0.9);
+  background: linear-gradient(160deg, rgba(66, 32, 6, 0.9) 0%, rgba(15, 23, 42, 0.95) 100%);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.7), 0 0 55px rgba(251, 191, 36, 0.35);
 }
 
 #ss-casino-curtain[data-curtain-mode="crash"]::before {
-  border-color: rgba(239, 68, 68, 0.8);
-  background: linear-gradient(160deg, rgba(69, 10, 10, 0.92) 0%, rgba(15, 23, 42, 0.98) 100%);
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.7), 0 0 55px rgba(239, 68, 68, 0.28);
+  border-color: rgba(239, 68, 68, 0.85);
+  background: linear-gradient(160deg, rgba(69, 10, 10, 0.9) 0%, rgba(15, 23, 42, 0.95) 100%);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.7), 0 0 55px rgba(239, 68, 68, 0.3);
 }
 
 html.ss-mask-menus #ss-casino-curtain {
@@ -300,8 +355,8 @@ html.ss-mask-menus #ss-casino-curtain {
 #ss-casino-curtain .ss-curtain-mult {
   padding: 4px 12px;
   border-radius: 8px;
-  background: rgba(15, 23, 42, 0.8);
-  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.35);
   font-size: 15px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
@@ -311,7 +366,7 @@ html.ss-mask-menus #ss-casino-curtain {
 #ss-casino-curtain .ss-curtain-subtitle {
   margin: 0;
   font-size: 13px;
-  color: #94a3b8;
+  color: #cbd5e1;
   text-align: center;
 }
 
@@ -346,10 +401,10 @@ html.ss-mask-menus #ss-casino-curtain {
   background: linear-gradient(0deg, #090d16 0%, #0f172a 92%, rgba(15, 23, 42, 0.96) 100%);
   border-top: 2px solid rgba(245, 158, 11, 0.35);
   display: grid;
-  grid-template-columns: 1.45fr 1fr 0.95fr 1.1fr;
+  grid-template-columns: 1.35fr 0.95fr 1.15fr 1fr;
   align-items: center;
-  gap: 14px;
-  padding: 10px 24px;
+  gap: 12px;
+  padding: 10px 20px;
   box-sizing: border-box;
   font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: #f8fafc;
@@ -382,7 +437,7 @@ html.ss-mask-menus #ss-casino-curtain {
 
 #ss-bet-input,
 #ss-auto-cashout-input {
-  width: 84px;
+  width: 78px;
   padding: 7px 10px;
   border-radius: 8px;
   border: 1px solid rgba(148, 163, 184, 0.3);
@@ -427,21 +482,36 @@ html.ss-mask-menus #ss-casino-curtain {
 .ss-autocash-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-}
-
-.ss-switch {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  cursor: pointer;
+  gap: 8px;
 }
 
 #ss-auto-cashout-toggle {
-  width: 38px;
+  width: 24px;
   height: 22px;
   accent-color: #10b981;
   cursor: pointer;
+}
+
+#ss-auto-play-btn {
+  flex: 1;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  background: rgba(15, 23, 42, 0.92);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+#ss-auto-play-btn.is-active {
+  border-color: #10b981;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.26) 0%, rgba(6, 95, 70, 0.45) 100%);
+  color: #34d399;
+  box-shadow: 0 0 16px rgba(16, 185, 129, 0.32);
 }
 
 #ss-main-action-btn {

@@ -26,6 +26,13 @@
     x5: { label: 'x5 ХАРДКОР', maneuverBonus: 0.28, timeRate: 2.1 }
   };
 
+  const BOT_MANEUVER_KEYS = [
+    { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+    { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+    { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+    { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 }
+  ];
+
   const MANEUVER_CODES = new Set([
     'ArrowLeft',
     'ArrowRight',
@@ -59,6 +66,7 @@
     risk: 'x1',
     autoCashoutEnabled: false,
     autoCashoutMult: 2.5,
+    autoPlayEnabled: false,
     speedScale: 1.0,
     history: [...DEFAULT_HISTORY],
     lastRunTs: 0,
@@ -67,19 +75,24 @@
 
   let slotState = { ...DEFAULT_STATE, history: [...DEFAULT_HISTORY] };
   let currentPipelineState = STATES.IDLE_MASKED;
+  let backgroundSceneRunning = false;
   let activeBet = 0;
   let runStartMs = 0;
   let runBonusMultiplier = 0;
   let currentMultiplier = 1.0;
+  let botTargetMult = 2.5;
 
   let prepTimers = [];
   let startFallbackTimer = null;
   let loopHandle = null;
   let loopUsesRaf = false;
+  let botRestartTimer = null;
+  let botManeuverTimer = null;
   let sfxContext = null;
 
   // DOM references
   let topMaskBarEl = null;
+  let highScoreShieldEl = null;
   let historyRibbonEl = null;
   let liveMultiplierEl = null;
   let livePayoutEl = null;
@@ -99,6 +112,7 @@
   let riskButtons = {};
   let autoCashoutToggleEl = null;
   let autoCashoutInputEl = null;
+  let autoPlayBtnEl = null;
   let mainActionBtnEl = null;
   let mainActionTitleEl = null;
   let mainActionSubEl = null;
@@ -109,9 +123,6 @@
   let modalSpeedInputEl = null;
   let modalCurrencyButtons = {};
 
-  /**
-   * Format numeric money with space thousands separator and 2 decimal places: e.g. "1 200.00 €".
-   */
   function formatMoney(amount, currency = slotState.currency) {
     const num = Number(amount);
     const safe = Number.isFinite(num) ? num : 0;
@@ -138,6 +149,10 @@
     }
   }
 
+  function setBetArmedAttr(armed) {
+    setAttrSafe(document.documentElement, 'data-ss-bet-armed', armed ? 'true' : 'false');
+  }
+
   /**
    * Synchronously toggle root mask/run classes.
    */
@@ -162,9 +177,6 @@
     }
   }
 
-  /**
-   * Post command from ISOLATED world UI to MAIN world page-hook.js.
-   */
   function postToMain(action, extra = {}) {
     window.postMessage(
       {
@@ -201,9 +213,17 @@
     }
   }
 
-  /**
-   * Persist current slotState into chrome.storage.local.
-   */
+  function clearBotTimers() {
+    if (botRestartTimer !== null) {
+      clearTimeout(botRestartTimer);
+      botRestartTimer = null;
+    }
+    if (botManeuverTimer !== null) {
+      clearTimeout(botManeuverTimer);
+      botManeuverTimer = null;
+    }
+  }
+
   function persistState() {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
       return;
@@ -216,9 +236,6 @@
     });
   }
 
-  /**
-   * Hydrate persisted state from chrome.storage.local on load.
-   */
   function initStorageState() {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
       return;
@@ -243,6 +260,7 @@
           Number.isFinite(Number(saved.autoCashoutMult)) && Number(saved.autoCashoutMult) >= 1.05
             ? Number(saved.autoCashoutMult)
             : 2.5,
+        autoPlayEnabled: Boolean(saved.autoPlayEnabled),
         speedScale:
           Number.isFinite(Number(saved.speedScale)) && Number(saved.speedScale) > 0
             ? Number(saved.speedScale)
@@ -251,12 +269,12 @@
       };
 
       renderAllUI();
+      if (slotState.autoPlayEnabled && currentPipelineState !== STATES.RUNNING_UNMASKED) {
+        scheduleAutoPlayRestart(1500);
+      }
     });
   }
 
-  /**
-   * Record a finished round multiplier into the 8-capsule history ribbon.
-   */
   function pushHistoryMultiplier(mult) {
     const val = Number(Number(mult).toFixed(2));
     slotState.history = [val, ...slotState.history].slice(0, 8);
@@ -315,6 +333,10 @@
     }
     if (autoCashoutInputEl && String(autoCashoutInputEl.value) !== String(slotState.autoCashoutMult)) {
       autoCashoutInputEl.value = Number(slotState.autoCashoutMult).toFixed(2);
+    }
+    if (autoPlayBtnEl) {
+      autoPlayBtnEl.className = slotState.autoPlayEnabled ? 'is-active' : '';
+      autoPlayBtnEl.textContent = slotState.autoPlayEnabled ? '🤖 АВТО-ИГРА: ВКЛ' : '🤖 АВТО-ИГРА: ВЫКЛ';
     }
 
     if (mainActionBtnEl && mainActionTitleEl && mainActionSubEl) {
@@ -379,9 +401,6 @@
     renderBottomDeck();
   }
 
-  /**
-   * Synthesize a crisp casino coin/register chime via Web Audio API.
-   */
   function playCoinChime() {
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
     if (typeof AudioCtor !== 'function') {
@@ -417,13 +436,10 @@
       osc.start(now);
       osc.stop(now + 0.19);
     } catch (_) {
-      // Ignore audio synthesis issues in restricted environments
+      // Ignore audio errors
     }
   }
 
-  /**
-   * Spawn a floating 3D money popup over the center of the game viewport.
-   */
   function spawnMoneyPopup(deltaMoney) {
     if (!popupLayerEl || typeof document.createElement !== 'function') {
       return;
@@ -446,9 +462,6 @@
     }, 860);
   }
 
-  /**
-   * Compute live multiplier from elapsed time + maneuver bonus.
-   */
   function computeCurrentMultiplier(nowMs = Date.now()) {
     const elapsedSec = Math.max(0, nowMs - runStartMs) / 1000;
     const riskCfg = RISK_CONFIG[slotState.risk] || RISK_CONFIG.x1;
@@ -457,11 +470,14 @@
   }
 
   function checkAutoCashout() {
-    if (
-      currentPipelineState === STATES.RUNNING_UNMASKED &&
-      slotState.autoCashoutEnabled &&
-      currentMultiplier >= slotState.autoCashoutMult
-    ) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+      return false;
+    }
+    if (slotState.autoCashoutEnabled && currentMultiplier >= slotState.autoCashoutMult) {
+      cashOutRun();
+      return true;
+    }
+    if (slotState.autoPlayEnabled && currentMultiplier >= botTargetMult) {
       cashOutRun();
       return true;
     }
@@ -507,10 +523,6 @@
     }
   }
 
-  /**
-   * Handle player maneuver (WASD / Arrow keys) during active run:
-   * boosts multiplier according to volatility and spawns 3D money popup + coin chime.
-   */
   function handlePlayerManeuver() {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return false;
@@ -529,8 +541,85 @@
   }
 
   /**
-   * Adjust bet amount from quick-bet controls or input.
+   * Auto-Play Bot: schedule next round start 1.5s after round end.
    */
+  function scheduleAutoPlayRestart(delayMs = 1500) {
+    if (botRestartTimer !== null) {
+      clearTimeout(botRestartTimer);
+      botRestartTimer = null;
+    }
+    if (!slotState.autoPlayEnabled) {
+      return;
+    }
+    botRestartTimer = setTimeout(() => {
+      botRestartTimer = null;
+      if (
+        slotState.autoPlayEnabled &&
+        currentPipelineState !== STATES.RUNNING_UNMASKED &&
+        currentPipelineState !== STATES.STARTING_RUN
+      ) {
+        startBetRun();
+      }
+    }, delayMs);
+  }
+
+  /**
+   * Auto-Play Bot: send realistic maneuver keys to Unity every 350-650ms during run.
+   */
+  function startBotPlayLoop() {
+    if (botManeuverTimer !== null) {
+      clearTimeout(botManeuverTimer);
+      botManeuverTimer = null;
+    }
+    if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
+      return;
+    }
+
+    botTargetMult = slotState.autoCashoutEnabled
+      ? slotState.autoCashoutMult
+      : Number((1.80 + Math.random() * 4.70).toFixed(2));
+
+    const scheduleNextManeuver = () => {
+      if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
+        botManeuverTimer = null;
+        return;
+      }
+      const delay = 350 + Math.floor(Math.random() * 301);
+      botManeuverTimer = setTimeout(() => {
+        if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
+          botManeuverTimer = null;
+          return;
+        }
+        const chosen = BOT_MANEUVER_KEYS[Math.floor(Math.random() * BOT_MANEUVER_KEYS.length)];
+        postToMain('TRIGGER_UNITY_KEY', chosen);
+        handlePlayerManeuver();
+        if (currentPipelineState === STATES.RUNNING_UNMASKED) {
+          scheduleNextManeuver();
+        }
+      }, delay);
+    };
+
+    scheduleNextManeuver();
+  }
+
+  function toggleAutoPlay(forceState) {
+    const nextEnabled = typeof forceState === 'boolean' ? forceState : !slotState.autoPlayEnabled;
+    slotState.autoPlayEnabled = nextEnabled;
+    persistState();
+    renderBottomDeck();
+
+    if (nextEnabled) {
+      if (currentPipelineState === STATES.RUNNING_UNMASKED) {
+        startBotPlayLoop();
+      } else if (currentPipelineState !== STATES.STARTING_RUN) {
+        scheduleAutoPlayRestart(1500);
+      }
+    } else {
+      clearBotTimers();
+    }
+    return slotState.autoPlayEnabled;
+  }
+
   function setBetAmount(nextBet) {
     const parsed = Number(nextBet);
     if (!Number.isFinite(parsed)) {
@@ -586,8 +675,7 @@
   }
 
   /**
-   * Mount #ss-top-mask-bar, #ss-popup-layer, #ss-casino-curtain,
-   * #ss-bottom-bet-deck, and hidden #ss-streamer-modal.
+   * Mount all casino UI overlays, including top-right #ss-highscore-shield and #ss-auto-play-btn.
    */
   function ensureOverlayElements() {
     const mountParent = document.body || document.documentElement;
@@ -599,7 +687,6 @@
       topMaskBarEl = document.createElement('div');
       topMaskBarEl.id = 'ss-top-mask-bar';
 
-      // Left: Provider + Provably Fair + 8-capsule history
       const leftCol = document.createElement('div');
       leftCol.className = 'ss-top-left';
 
@@ -628,7 +715,6 @@
       leftCol.appendChild(providerRow);
       leftCol.appendChild(historyRibbonEl);
 
-      // Center: Live Multiplier + Live Win
       const centerCol = document.createElement('div');
       centerCol.className = 'ss-top-center';
 
@@ -657,7 +743,6 @@
       centerCol.appendChild(multBlock);
       centerCol.appendChild(payoutBlock);
 
-      // Right: Casino Wallet
       const rightCol = document.createElement('div');
       rightCol.className = 'ss-top-right';
 
@@ -678,6 +763,42 @@
       topMaskBarEl.appendChild(centerCol);
       topMaskBarEl.appendChild(rightCol);
       mountParent.appendChild(topMaskBarEl);
+    }
+
+    if (!highScoreShieldEl && !document.getElementById('ss-highscore-shield')) {
+      highScoreShieldEl = document.createElement('div');
+      highScoreShieldEl.id = 'ss-highscore-shield';
+
+      const shieldText = document.createElement('div');
+      shieldText.className = 'ss-shield-text';
+      shieldText.textContent = 'LIVE RTP: 98.5% • MAX WIN: 5,000x';
+
+      const subRow = document.createElement('div');
+      subRow.className = 'ss-shield-subrow';
+
+      const statusLabel = document.createElement('span');
+      statusLabel.className = 'ss-shield-status';
+      statusLabel.textContent = 'STREAM VERIFIED';
+
+      if (typeof document.createElementNS === 'function') {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        setAttrSafe(svg, 'viewBox', '0 0 110 28');
+        svg.setAttribute('class', 'ss-shield-sparkline');
+        const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+        pathEl.setAttribute('fill', 'none');
+        pathEl.setAttribute('stroke', '#34d399');
+        pathEl.setAttribute('stroke-width', '2.2');
+        pathEl.setAttribute('points', '2,24 22,19 38,22 56,12 74,16 92,6 108,3');
+        svg.appendChild(pathEl);
+        subRow.appendChild(statusLabel);
+        subRow.appendChild(svg);
+      } else {
+        subRow.appendChild(statusLabel);
+      }
+
+      highScoreShieldEl.appendChild(shieldText);
+      highScoreShieldEl.appendChild(subRow);
+      mountParent.appendChild(highScoreShieldEl);
     }
 
     if (!popupLayerEl && !document.getElementById('ss-popup-layer')) {
@@ -734,7 +855,6 @@
       bottomDeckEl = document.createElement('div');
       bottomDeckEl.id = 'ss-bottom-bet-deck';
 
-      // Group 1: Bet amount
       const betGroup = document.createElement('div');
       betGroup.className = 'ss-deck-group';
       betLabelEl = document.createElement('span');
@@ -765,7 +885,6 @@
       betGroup.appendChild(betLabelEl);
       betGroup.appendChild(betRow);
 
-      // Group 2: Risk / Volatility
       const riskGroup = document.createElement('div');
       riskGroup.className = 'ss-deck-group';
       const riskLabel = document.createElement('span');
@@ -790,12 +909,11 @@
       riskGroup.appendChild(riskLabel);
       riskGroup.appendChild(riskRow);
 
-      // Group 3: Auto-Cashout
       const autoGroup = document.createElement('div');
       autoGroup.className = 'ss-deck-group';
       const autoLabel = document.createElement('span');
       autoLabel.className = 'ss-deck-label';
-      autoLabel.textContent = 'АВТО-ВЫВОД';
+      autoLabel.textContent = 'АВТО-ВЫВОД И БОТ';
       const autoRow = document.createElement('div');
       autoRow.className = 'ss-autocash-row';
 
@@ -819,12 +937,20 @@
         renderBottomDeck();
       });
 
+      autoPlayBtnEl = document.createElement('button');
+      autoPlayBtnEl.id = 'ss-auto-play-btn';
+      autoPlayBtnEl.type = 'button';
+      autoPlayBtnEl.textContent = '🤖 АВТО-ИГРА: ВЫКЛ';
+      autoPlayBtnEl.addEventListener('click', () => {
+        toggleAutoPlay();
+      });
+
       autoRow.appendChild(autoCashoutToggleEl);
       autoRow.appendChild(autoCashoutInputEl);
+      autoRow.appendChild(autoPlayBtnEl);
       autoGroup.appendChild(autoLabel);
       autoGroup.appendChild(autoRow);
 
-      // Group 4: Primary Action Button
       mainActionBtnEl = document.createElement('button');
       mainActionBtnEl.id = 'ss-main-action-btn';
       mainActionBtnEl.type = 'button';
@@ -861,7 +987,6 @@
       title.className = 'ss-modal-title';
       title.textContent = 'НАСТРОЙКИ КОШЕЛЬКА И КРИВОЙ';
 
-      // Currency selector
       const currField = document.createElement('div');
       currField.className = 'ss-modal-field';
       const currLabel = document.createElement('span');
@@ -887,7 +1012,6 @@
       currField.appendChild(currLabel);
       currField.appendChild(currRow);
 
-      // Custom balance input
       const balField = document.createElement('div');
       balField.className = 'ss-modal-field';
       const balLabel = document.createElement('span');
@@ -901,7 +1025,6 @@
       balField.appendChild(balLabel);
       balField.appendChild(modalBalanceInputEl);
 
-      // Speed scale input
       const spdField = document.createElement('div');
       spdField.className = 'ss-modal-field';
       const spdLabel = document.createElement('span');
@@ -956,7 +1079,14 @@
         if (!document.body) {
           return;
         }
-        for (const el of [topMaskBarEl, popupLayerEl, curtainEl, bottomDeckEl, streamerModalEl]) {
+        for (const el of [
+          topMaskBarEl,
+          highScoreShieldEl,
+          popupLayerEl,
+          curtainEl,
+          bottomDeckEl,
+          streamerModalEl
+        ]) {
           if (el && el.parentNode !== document.body) {
             document.body.appendChild(el);
           }
@@ -967,11 +1097,12 @@
   }
 
   /**
-   * Under #ss-casino-curtain, automatically advance Unity post-crash screens
-   * ("Save me!", "New High Score! Press Space to continue") to the Score/PLAY screen.
+   * Under #ss-casino-curtain, dismiss post-crash overlays and launch background 3D scene
+   * so Score / Yutani never lingers behind the blurred glass card.
    */
   function prepareNextUnityRun() {
     clearPrepTimers();
+    postToMain('START_MENU_AUTOCLICK');
 
     const t1 = setTimeout(() => {
       postToMain('TRIGGER_UNITY_SPACE');
@@ -984,13 +1115,13 @@
     prepTimers.push(t1, t2);
   }
 
-  /**
-   * Enter active run state, lift curtain, and begin 60 FPS multiplier growth.
-   */
   function enterRunningUnmasked() {
     clearStartFallbackTimer();
     clearPrepTimers();
+    postToMain('STOP_MENU_AUTOCLICK');
+
     currentPipelineState = STATES.RUNNING_UNMASKED;
+    setBetArmedAttr(true);
     runStartMs = Date.now();
     runBonusMultiplier = 0;
     currentMultiplier = 1.0;
@@ -998,12 +1129,12 @@
     setMaskState({ masked: false, runActive: true });
     renderAllUI();
     startMultiplierLoop();
+
+    if (slotState.autoPlayEnabled) {
+      startBotPlayLoop();
+    }
   }
 
-  /**
-   * Deduct stake, unmute Unity audio, trigger Space + PLAY, and wait for RUN_STARTED
-   * (or 250ms fallback) before revealing the run.
-   */
   function startBetRun() {
     if (currentPipelineState === STATES.STARTING_RUN || currentPipelineState === STATES.RUNNING_UNMASKED) {
       return false;
@@ -1020,9 +1151,11 @@
 
     clearPrepTimers();
     clearStartFallbackTimer();
+    clearBotTimers();
     stopMultiplierLoop();
 
     currentPipelineState = STATES.STARTING_RUN;
+    setBetArmedAttr(true);
     currentMultiplier = 1.0;
     runBonusMultiplier = 0;
 
@@ -1040,7 +1173,9 @@
     renderAllUI();
 
     postToMain('UNMUTE_UNITY_AUDIO');
-    postToMain('TRIGGER_UNITY_SPACE');
+    if (!backgroundSceneRunning) {
+      postToMain('TRIGGER_UNITY_SPACE');
+    }
 
     startFallbackTimer = setTimeout(() => {
       if (currentPipelineState === STATES.STARTING_RUN) {
@@ -1051,10 +1186,6 @@
     return true;
   }
 
-  /**
-   * Cash out active run: lock multiplier, credit balance, mute Unity audio,
-   * and display golden WIN curtain in 0ms.
-   */
   function cashOutRun(explicitPayoutOverride) {
     if (
       currentPipelineState !== STATES.RUNNING_UNMASKED &&
@@ -1064,6 +1195,7 @@
     }
 
     clearStartFallbackTimer();
+    clearBotTimers();
     stopMultiplierLoop();
 
     if (currentPipelineState === STATES.RUNNING_UNMASKED && typeof explicitPayoutOverride !== 'number') {
@@ -1080,6 +1212,7 @@
     pushHistoryMultiplier(lockedMult);
 
     currentPipelineState = STATES.CASHED_OUT_MASKED;
+    setBetArmedAttr(false);
     setMaskState({ masked: true, runActive: false });
 
     renderCurtain({
@@ -1095,12 +1228,12 @@
     renderAllUI();
 
     postToMain('MUTE_UNITY_AUDIO');
+    if (slotState.autoPlayEnabled) {
+      scheduleAutoPlayRestart(1500);
+    }
     return true;
   }
 
-  /**
-   * Handle keyboard shortcuts (Alt+R, Alt+B, Esc, WASD/Arrows, Space/Enter/E).
-   */
   function handleGlobalKeyDown(event) {
     if (!event || event.isTrusted === false) {
       return;
@@ -1111,21 +1244,18 @@
     const targetTag = event.target && event.target.tagName ? String(event.target.tagName).toUpperCase() : '';
     const isTyping = targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
 
-    // Alt + R: silent balance reset to 1 200.00 €
     if (event.altKey && (code === 'KeyR' || keyLower === 'r' || keyLower === 'к')) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
       resetBalanceSilently();
       return;
     }
 
-    // Alt + B: toggle hidden streamer modal
     if (event.altKey && (code === 'KeyB' || keyLower === 'b' || keyLower === 'и')) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
       toggleStreamerModal();
       return;
     }
 
-    // Esc: close hidden streamer modal if open
     if (event.key === 'Escape' || code === 'Escape') {
       if (streamerModalEl && streamerModalEl.getAttribute && streamerModalEl.getAttribute('data-open') === 'true') {
         toggleStreamerModal(false);
@@ -1163,9 +1293,6 @@
     }
   }
 
-  /**
-   * Handle lifecycle events from page-hook.js (MAIN world).
-   */
   window.addEventListener('message', (event) => {
     if (event.source && event.source !== window) {
       return;
@@ -1189,6 +1316,8 @@
           buttonText: 'СДЕЛАТЬ СТАВКУ (СТАРТ)',
           buttonDisabled: false
         });
+        postToMain('MUTE_UNITY_AUDIO');
+        postToMain('START_MENU_AUTOCLICK');
       }
       return;
     }
@@ -1196,28 +1325,41 @@
     if (type === 'RUN_STARTED') {
       slotState.lastRunTs = ts || Date.now();
       persistState();
-      if (
-        currentPipelineState === STATES.STARTING_RUN ||
-        currentPipelineState === STATES.IDLE_MASKED ||
-        currentPipelineState === STATES.CRASHED_MASKED
-      ) {
+      if (currentPipelineState === STATES.STARTING_RUN) {
+        backgroundSceneRunning = false;
         enterRunningUnmasked();
+      } else {
+        // Background 3D scene started behind the glass curtain -> keep curtain visible & audio muted
+        backgroundSceneRunning = true;
+        setBetArmedAttr(false);
+        setMaskState({ masked: true, runActive: false });
+        postToMain('MUTE_UNITY_AUDIO');
       }
       return;
     }
 
     if (type === 'RUN_CRASHED') {
+      backgroundSceneRunning = false;
       clearStartFallbackTimer();
       stopMultiplierLoop();
+      setBetArmedAttr(false);
       setMaskState({ masked: true, runActive: false });
       slotState.lastCrashTs = ts || Date.now();
 
-      if (currentPipelineState === STATES.CASHED_OUT_MASKED) {
+      if (currentPipelineState === STATES.CASHED_OUT_MASKED || currentPipelineState === STATES.IDLE_MASKED) {
         persistState();
         prepareNextUnityRun();
         return;
       }
 
+      if (currentPipelineState === STATES.CRASHED_MASKED) {
+        // Background scene crashed again behind crash curtain -> silently restart scene
+        persistState();
+        prepareNextUnityRun();
+        return;
+      }
+
+      clearBotTimers();
       const crashedMult =
         currentPipelineState === STATES.RUNNING_UNMASKED
           ? computeCurrentMultiplier(Date.now())
@@ -1238,13 +1380,19 @@
         buttonDisabled: false
       });
       renderAllUI();
+      postToMain('MUTE_UNITY_AUDIO');
       prepareNextUnityRun();
+
+      if (slotState.autoPlayEnabled) {
+        scheduleAutoPlayRestart(1500);
+      }
     }
   });
 
   window.addEventListener('keydown', handleGlobalKeyDown, true);
 
-  // Initial load MUST start in IDLE_MASKED with ss-mask-menus active
+  // Initial load MUST start in IDLE_MASKED with ss-mask-menus active & bet unarmed
+  setBetArmedAttr(false);
   setMaskState({ masked: true, runActive: false });
   ensureOverlayElements();
   attachBodyObserverIfNeeded();
@@ -1267,6 +1415,7 @@
     handleManeuver: handlePlayerManeuver,
     tickMultiplier: updateRunTick,
     resetBalanceSilently,
-    toggleStreamerModal
+    toggleStreamerModal,
+    toggleAutoPlay
   };
 })();
