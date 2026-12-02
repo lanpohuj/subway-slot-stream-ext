@@ -345,7 +345,7 @@ function createBrowserSandbox() {
 async function runTests() {
   console.log('Running Step 1 tests...');
 
-  // 1. Validate manifest & zero gl.readPixels
+  // 1. Validate manifest & zero gl.readPixels & zero freeze backdrop
   assert.ok(fs.existsSync(MANIFEST_PATH));
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
   assert.equal(manifest.manifest_version, 3);
@@ -354,10 +354,12 @@ async function runTests() {
 
   const pageHookCode = fs.readFileSync(PAGE_HOOK_PATH, 'utf8');
   const contentSlotCode = fs.readFileSync(CONTENT_SLOT_PATH, 'utf8');
+  const cssCode = fs.readFileSync(path.join(EXT_DIR, 'slot-styles.css'), 'utf8');
   new vm.Script(pageHookCode, { filename: 'page-hook.js' });
   new vm.Script(contentSlotCode, { filename: 'content-slot.js' });
   assert.equal(/readPixels/i.test(pageHookCode), false, 'Must NOT call gl.readPixels');
-  console.log('✓ manifest.json, syntax, and zero gl.readPixels verified');
+  assert.equal(/ss-3d-freeze-backdrop|freezeCanvas|freezeCtx/i.test(pageHookCode + contentSlotCode + cssCode), false, 'Freeze backdrop must be completely removed');
+  console.log('✓ manifest.json, syntax, zero gl.readPixels, and zero #ss-3d-freeze-backdrop verified');
 
   // 2. Boot page-hook.js & verify Emscripten EventTarget.prototype.addEventListener Space blocker
   const env = createBrowserSandbox();
@@ -366,14 +368,19 @@ async function runTests() {
 
   assert.equal(env.windowObj.__SUBWAY_SLOT_HOOK_INSTALLED__, true);
   assert.equal(env.windowObj.__ssBlockUnitySpace, true, 'Unity Space must be blocked by default');
+  assert.equal(env.document.getElementById('ss-3d-freeze-backdrop'), null, 'Must never create #ss-3d-freeze-backdrop canvas');
   assert.equal(env.lsMap.get('hoverboards'), '99999');
 
-  // Simulate Emscripten registering Unity's keydown listener
+  // Simulate Emscripten registering Unity's keydown/keyup listeners
   let emscriptenReceivedSpaceCount = 0;
+  let emscriptenReceivedSpaceKeyupCount = 0;
   let emscriptenReceivedArrowCount = 0;
   env.windowObj.addEventListener('keydown', (e) => {
     if (e.code === 'Space' || e.keyCode === 32) emscriptenReceivedSpaceCount += 1;
     if (e.code === 'ArrowLeft') emscriptenReceivedArrowCount += 1;
+  });
+  env.windowObj.addEventListener('keyup', (e) => {
+    if (e.code === 'Space' || e.keyCode === 32) emscriptenReceivedSpaceKeyupCount += 1;
   });
 
   const blockedSpaceEvt = new env.sandbox.KeyboardEvent('keydown', { key: ' ', code: 'Space', keyCode: 32, which: 32 });
@@ -385,17 +392,20 @@ async function runTests() {
   env.windowObj.dispatchEvent(new env.sandbox.KeyboardEvent('keydown', { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 }));
   assert.equal(emscriptenReceivedArrowCount, 1, 'Arrows must pass to Emscripten normally');
 
-  // Two-phase Start Run trigger: 25ms brief Space unlock + PLAY button clicks
+  // Start Run trigger: focus canvas + unlock Space + keydown + PLAY (0.58, 0.84) + 50ms keyup + re-lock
   env.canvas.dispatched.length = 0;
+  env.canvas.focused = false;
   env.windowObj.__subwaySlotTriggerUnityStartRun();
-  assert.equal(emscriptenReceivedSpaceCount, 1, 'Single Space must reach Unity during StartRun trigger');
+  assert.equal(env.canvas.focused, true, 'StartRun trigger must call unityCanvas.focus()');
+  assert.equal(emscriptenReceivedSpaceCount, 1, 'Space keydown must reach Unity during StartRun trigger');
   assert.ok(
-    env.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.57 && e.clientY === 600 * 0.825),
-    'StartRun trigger must also click green PLAY button'
+    env.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.58 && e.clientY === 600 * 0.84),
+    'StartRun trigger must also click green PLAY button at (0.58, 0.84)'
   );
-  env.timers.advanceBy(25);
-  assert.equal(env.windowObj.__ssBlockUnitySpace, true, '__ssBlockUnitySpace must re-lock after 25ms');
-  console.log('✓ Emscripten EventTarget.prototype.addEventListener keyCode 32 blocker & 25ms unlock verified');
+  env.timers.advanceBy(55);
+  assert.equal(emscriptenReceivedSpaceKeyupCount, 1, 'Space keyup must reach Unity 50ms after keydown');
+  assert.equal(env.windowObj.__ssBlockUnitySpace, true, '__ssBlockUnitySpace must re-lock after keyup');
+  console.log('✓ Emscripten Space blocker, unityCanvas.focus(), 50ms keyup & PLAY (0.58, 0.84) verified');
 
   // 3. Verify single click allowed, dblclick & <400ms rapid repeat click blocked during active run
   env.windowObj.PokiSDK = {
@@ -428,13 +438,12 @@ async function runTests() {
   env.windowObj.dispatchEvent(down2);
   assert.equal(down2.defaultPrevented, true, 'Rapid repeat mousedown (<400ms) must be blocked');
 
-  // 4. Verify PLAY (0.57, 0.825) & (0.57, 0.88) and Hoverboard X (0.358, 0.252) single clicks
+  // 4. Verify PLAY (0.58, 0.84) and Hoverboard X (0.358, 0.252) single clicks + 550ms wait loop until canvas motion
   env.canvas.dispatched.length = 0;
   env.windowObj.__subwaySlotTriggerUnityStartRun();
-  env.timers.advanceBy(25);
+  env.timers.advanceBy(55);
   const playClicks = env.canvas.dispatched.filter((e) => e.type === 'click');
-  assert.ok(playClicks.some((c) => c.clientX === 1000 * 0.57 && c.clientY === 600 * 0.825));
-  assert.ok(playClicks.some((c) => c.clientX === 1000 * 0.57 && c.clientY === 600 * 0.88));
+  assert.ok(playClicks.some((c) => c.clientX === 1000 * 0.58 && c.clientY === 600 * 0.84));
 
   env.canvas.dispatched.length = 0;
   env.windowObj.__subwaySlotClickHoverboardClose();
@@ -442,41 +451,47 @@ async function runTests() {
   assert.ok(closeClick);
   assert.equal(closeClick.clientX, 1000 * 0.358);
   assert.equal(closeClick.clientY, 600 * 0.252);
-  console.log('✓ Canvas dblclick/400ms guard, PLAY (0.57, 0.825/0.88) & X (0.358, 0.252) verified');
+  console.log('✓ Canvas dblclick/400ms guard, PLAY (0.58, 0.84) & X (0.358, 0.252) verified');
 
-  // 4b. Verify 3D freeze-frame backdrop (#ss-3d-freeze-backdrop) capture, 0ms gameplayStop mask, and center-white hold
-  const freezeBackdrop = env.document.getElementById('ss-3d-freeze-backdrop');
-  assert.ok(freezeBackdrop, '#ss-3d-freeze-backdrop canvas must be created');
-  const drawsBefore = env.getDrawImageCalls();
-  assert.equal(env.windowObj.__subwaySlotCaptureFreezeFrame(), true, 'Clean active run captures 3D freeze-frame');
-  assert.ok(env.getDrawImageCalls() > drawsBefore);
-
+  // 4b. Verify synchronized 550ms start wait -> canvas pixel motion (>3% diff, no white Score sheet) confirms run
   env.windowObj.PokiSDK.gameplayStop();
-  assert.equal(freezeBackdrop.style.display, 'block', 'gameplayStop() must show 3D freeze backdrop at 0ms');
-  assert.equal(env.classList.contains('ss-freeze-active'), true);
+  assert.equal(env.windowObj.__subwaySlotIsRunning(), false);
+  env.document.documentElement.setAttribute = () => {};
+  env.canvas.dispatched.length = 0;
+  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'WAITING_FOR_UNITY_START' }, '*');
+  assert.equal(env.windowObj.__subwaySlotIsWaitingStart(), true);
 
-  // White Score sheet in center keeps freeze backdrop visible even if gameplayStart fires before center clears
-  const whiteScoreBuf = new Uint8Array(64 * 64 * 4);
-  fillRect64(whiteScoreBuf, 0, 0, 63, 63, 155, 120, 85);
-  fillRect64(whiteScoreBuf, 20, 14, 44, 50, 245, 245, 245); // white SaveMe / Score sheet
-  const whiteScan = env.windowObj.__subwaySlotCheckMotionAndModals(whiteScoreBuf);
-  assert.equal(whiteScan.centerHasWhiteModal, true, '9-point center white sheet must be detected');
-  assert.equal(env.windowObj.__subwaySlotCaptureFreezeFrame(), false, 'Must NEVER overwrite freeze backdrop with white Score frame');
+  const staticWhiteBuf = new Uint8Array(64 * 64 * 4);
+  fillRect64(staticWhiteBuf, 0, 0, 63, 63, 155, 120, 85);
+  fillRect64(staticWhiteBuf, 20, 14, 44, 50, 245, 245, 245); // white Score sheet
+  const whiteScan = env.windowObj.__subwaySlotCheckCanvasMotion(staticWhiteBuf);
+  assert.equal(whiteScan.centerHasWhiteModal, true);
+  assert.equal(env.windowObj.__subwaySlotIsRunning(), false, 'Must NOT start run while white Score sheet is visible');
 
-  env.windowObj.PokiSDK.gameplayStart();
-  assert.equal(freezeBackdrop.style.display, 'block', 'Freeze backdrop must stay active while center still shows Score sheet');
+  // Advance 600ms while waiting -> repeats Space + PLAY (0.58, 0.84) at 550ms
+  env.timers.advanceBy(600);
+  assert.ok(
+    env.canvas.dispatched.filter((e) => e.type === 'click' && e.clientX === 1000 * 0.58).length >= 2,
+    'Start pipeline must retry every 550ms while Unity is not moving'
+  );
 
-  // Once center clears of white Score sheet, radar emits UNITY_CENTER_CLEAR and hides freeze backdrop
-  const clearRunBuf = new Uint8Array(64 * 64 * 4);
-  fillRect64(clearRunBuf, 0, 0, 63, 63, 155, 120, 85);
+  // Two clear moving frames (>3% pixel diff, zero white modal) trigger RUN_STARTED automatically!
+  const clearFrame1 = new Uint8Array(64 * 64 * 4);
+  fillRect64(clearFrame1, 0, 0, 63, 63, 155, 120, 85);
+  env.windowObj.__subwaySlotCheckCanvasMotion(clearFrame1);
+  assert.equal(env.windowObj.__subwaySlotIsRunning(), false, 'Single static snapshot does not trigger motion start yet');
+
+  const clearFrame2 = new Uint8Array(64 * 64 * 4);
+  fillRect64(clearFrame2, 0, 0, 63, 63, 155, 120, 85);
+  fillRect64(clearFrame2, 0, 40, 63, 55, 200, 145, 100); // > 20% road pixel change
   env.postedMessages.length = 0;
-  const clearScan = env.windowObj.__subwaySlotCheckMotionAndModals(clearRunBuf);
-  assert.equal(clearScan.centerHasWhiteModal, false);
-  assert.ok(env.postedMessages.some((m) => m.data.type === 'UNITY_CENTER_CLEAR'));
-  assert.equal(freezeBackdrop.style.display, 'none', 'Freeze backdrop must hide once running & center is clear');
-  console.log('✓ #ss-3d-freeze-backdrop, 0ms gameplayStop mask & 9-point white SaveMe/Score hold verified');
+  env.windowObj.__subwaySlotCheckCanvasMotion(clearFrame2);
+  assert.equal(env.windowObj.__subwaySlotIsRunning(), true, '>3% pixel diff & clear center confirms Unity start');
+  assert.equal(env.windowObj.__ssBlockUnitySpace, true);
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'RUN_STARTED'));
+  console.log('✓ 550ms retry & >3% live canvas motion start confirmation verified');
 
-  // 5. Verify 64x64 Motion, Modal & Radar Detector
+  // 5. Verify 64x64 Motion (>300ms freeze), Modal & 3-Lane Radar Detector
   // Frame 1: moving road + center obstacle + upper gold coins on lane 2 (x = 37..43, y = 24..31)
   const buf1 = new Uint8Array(64 * 64 * 4);
   fillRect64(buf1, 0, 0, 63, 63, 155, 120, 85); // gravel
@@ -488,11 +503,12 @@ async function runTests() {
   assert.deepEqual(JSON.parse(JSON.stringify(scan1.obstacles)), [false, true, false]);
   assert.equal(scan1.upperCoinLane, 2);
 
-  // Simulate frozen frames (< 1.5% diff on y=40..55 for > 160ms) -> UNITY_PAUSED_OR_MODAL
+  // Simulate frozen frames (<= 1.5% diff for > 300ms) -> UNITY_PAUSED_OR_MODAL
   env.postedMessages.length = 0;
-  env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 80ms frozen
-  env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 160ms frozen
-  const scanFrozen = env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 240ms frozen (>160ms)
+  env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 100ms
+  env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 200ms
+  env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 300ms
+  const scanFrozen = env.windowObj.__subwaySlotCheckMotionAndModals(buf1); // 400ms (>300ms)
   assert.equal(scanFrozen.frozen, true);
   assert.equal(env.windowObj.__ssIsActuallyRunning, false);
   assert.ok(env.postedMessages.some((m) => m.data.type === 'UNITY_PAUSED_OR_MODAL' && m.data.frozen === true));
@@ -510,8 +526,8 @@ async function runTests() {
     'Blue Hoverboard modal must immediately trigger red X click'
   );
 
-  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ 64x64 motion freeze, blue Hoverboard modal killer & 3-lane radar verified');
+  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
+  console.log('✓ 64x64 motion freeze (>300ms), blue Hoverboard modal killer & 3-lane radar verified');
   console.log('ALL STEP 1 TESTS PASSED (100%)');
 }
 

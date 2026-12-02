@@ -27,7 +27,8 @@
         ) {
           const wrappedListener = function (e) {
             if (e && (e.code === 'Space' || e.keyCode === 32 || e.which === 32 || e.key === ' ')) {
-              if (window.__ssBlockUnitySpace !== false) {
+              const isSyntheticRelease = e.type === 'keyup' && e.__ssAllowSpaceRelease === true;
+              if (!isSyntheticRelease && window.__ssBlockUnitySpace !== false) {
                 if (typeof e.preventDefault === 'function') e.preventDefault();
                 if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
                 return false;
@@ -51,16 +52,15 @@
 
   let isRunning = false;
   let waitingForUnityStart = false;
-  let sawWhiteModalInTransition = false;
-  let autoSkipTimer = null;
-  let radarTimer = null;
+  let startUnityRunTimer = null;
+  let startKeyupTimer = null;
+  let motionPollingTimer = null;
   let radarCanvas = null;
   let radarCtx = null;
-  let freezeCanvas = null;
-  let freezeCtx = null;
-  let prevRoadFrame = null;
+  let prevMotionFrame = null;
+  let prevFrameCleanForMotion = false;
+  let lastMotionScanMs = 0;
   let frozenMs = 0;
-  let lastFreezeCaptureMs = 0;
   let lastCoinEmitMs = 0;
   let lastCanvasDownMs = 0;
 
@@ -88,7 +88,7 @@
     );
   }
 
-  function setRootClasses({ runActive, maskMenus, freezeActive }) {
+  function setRootClasses({ runActive, maskMenus }) {
     const root = document.documentElement;
     if (!root || !root.classList) {
       return;
@@ -109,26 +109,18 @@
         root.classList.remove('ss-mask-menus');
       }
     }
-
-    if (typeof freezeActive === 'boolean') {
-      if (freezeActive) {
-        root.classList.add('ss-freeze-active');
-      } else {
-        root.classList.remove('ss-freeze-active');
-      }
-    }
   }
 
   function applyInitialIdleMask() {
     if (document.documentElement && document.documentElement.classList) {
-      setRootClasses({ runActive: false, maskMenus: true, freezeActive: false });
+      setRootClasses({ runActive: false, maskMenus: true });
       return;
     }
     if (typeof document.addEventListener === 'function') {
       document.addEventListener(
         'DOMContentLoaded',
         () => {
-          setRootClasses({ runActive: false, maskMenus: true, freezeActive: false });
+          setRootClasses({ runActive: false, maskMenus: true });
         },
         { once: true }
       );
@@ -136,88 +128,7 @@
   }
 
   function getGameCanvas() {
-    return document.querySelector('#canvas, #unity-canvas, canvas:not(#ss-3d-freeze-backdrop)');
-  }
-
-  /**
-   * Ensure fullscreen <canvas id="ss-3d-freeze-backdrop"> exists over Unity canvas
-   * and beneath result cards (z-index: 99990).
-   */
-  function ensureFreezeBackdropCanvas() {
-    if (freezeCanvas && freezeCtx) {
-      return { freezeCanvas, freezeCtx };
-    }
-    const existing = typeof document.getElementById === 'function' ? document.getElementById('ss-3d-freeze-backdrop') : null;
-    if (existing) {
-      freezeCanvas = existing;
-      if (typeof freezeCanvas.getContext === 'function') {
-        freezeCtx = freezeCanvas.getContext('2d');
-      }
-      return { freezeCanvas, freezeCtx };
-    }
-    if (typeof document.createElement !== 'function') {
-      return { freezeCanvas: null, freezeCtx: null };
-    }
-    const mountParent = document.body || document.documentElement;
-    if (!mountParent || typeof mountParent.appendChild !== 'function') {
-      return { freezeCanvas: null, freezeCtx: null };
-    }
-
-    freezeCanvas = document.createElement('canvas');
-    freezeCanvas.id = 'ss-3d-freeze-backdrop';
-    freezeCanvas.width = Number(window.innerWidth) || 1280;
-    freezeCanvas.height = Number(window.innerHeight) || 720;
-    if (freezeCanvas.style) {
-      freezeCanvas.style.display = 'none';
-    }
-    mountParent.appendChild(freezeCanvas);
-    if (typeof freezeCanvas.getContext === 'function') {
-      freezeCtx = freezeCanvas.getContext('2d');
-    }
-    return { freezeCanvas, freezeCtx };
-  }
-
-  function showFreezeBackdrop() {
-    const { freezeCanvas: fc } = ensureFreezeBackdropCanvas();
-    if (fc && fc.style) {
-      fc.style.display = 'block';
-    }
-    setRootClasses({ freezeActive: true });
-  }
-
-  function hideFreezeBackdrop() {
-    const { freezeCanvas: fc } = ensureFreezeBackdropCanvas();
-    if (fc && fc.style) {
-      fc.style.display = 'none';
-    }
-    setRootClasses({ freezeActive: false });
-  }
-
-  /**
-   * Copy clean 3D rails/trains frame from Unity canvas into #ss-3d-freeze-backdrop every 250ms.
-   */
-  function captureCleanFreezeFrame(nowMs = Date.now()) {
-    if (nowMs - lastFreezeCaptureMs < 250) {
-      return false;
-    }
-    const unityCanvas = getGameCanvas();
-    const { freezeCanvas: fc, freezeCtx: fctx } = ensureFreezeBackdropCanvas();
-    if (!unityCanvas || !fc || !fctx || typeof fctx.drawImage !== 'function') {
-      return false;
-    }
-    try {
-      const targetW = Number(unityCanvas.width) || Number(fc.width) || 1280;
-      const targetH = Number(unityCanvas.height) || Number(fc.height) || 720;
-      if (targetW > 0 && targetH > 0) {
-        if (fc.width !== targetW) fc.width = targetW;
-        if (fc.height !== targetH) fc.height = targetH;
-      }
-      fctx.drawImage(unityCanvas, 0, 0, fc.width, fc.height);
-      lastFreezeCaptureMs = nowMs;
-      return true;
-    } catch (_) {
-      return false;
-    }
+    return document.querySelector('#canvas, #unity-canvas, canvas');
   }
 
   function seedInfiniteInventory() {
@@ -534,7 +445,7 @@
     dispatchCanvasPointerClick(0.358, 0.252);
   }
 
-  function createUnityKeyboardEvent(type, { key = ' ', code = 'Space', keyCode = 32 } = {}) {
+  function createUnityKeyboardEvent(type, { key = ' ', code = 'Space', keyCode = 32, allowSpaceRelease = false } = {}) {
     const evt = new KeyboardEvent(type, {
       key,
       code,
@@ -544,6 +455,10 @@
       bubbles: true,
       cancelable: true
     });
+
+    if (allowSpaceRelease) {
+      evt.__ssAllowSpaceRelease = true;
+    }
 
     try {
       if (evt.keyCode !== keyCode) {
@@ -575,27 +490,41 @@
   }
 
   /**
-   * Two-phase auto-skip pipeline ("Save me! -> Score -> PLAY"):
-   * a) Temporarily unlocks Space (__ssBlockUnitySpace = false)
-   * b) Dispatches keydown + keypress + keyup for Space (keyCode: 32)
-   * c) Clicks green PLAY button at (0.57, 0.825) & (0.57, 0.88) via PointerEvent + MouseEvent
-   * d) Re-locks __ssBlockUnitySpace = true after 25ms so running never triggers Need Hoverboards?
+   * Actively trigger a run start inside Unity:
+   * 1) Focus unityCanvas
+   * 2) Temporarily allow Space (__ssBlockUnitySpace = false)
+   * 3) Dispatch real Space keydown (+ keypress) and keyup 50ms later on window, document, unityCanvas
+   * 4) Click green PLAY button on Score / Title screen at (0.58, 0.84)
    */
   function triggerUnityStartRun() {
     const canvas = getGameCanvas();
+    if (canvas && typeof canvas.focus === 'function') {
+      try {
+        canvas.focus();
+      } catch (_) {
+        // Ignore
+      }
+    }
+
+    if (startKeyupTimer !== null) {
+      clearTimeout(startKeyupTimer);
+      startKeyupTimer = null;
+    }
+
     window.__ssBlockUnitySpace = false;
 
     const spaceInit = { key: ' ', code: 'Space', keyCode: 32 };
     dispatchKeyEventToTargets('keydown', spaceInit, canvas);
     dispatchKeyEventToTargets('keypress', spaceInit, canvas);
-    dispatchKeyEventToTargets('keyup', spaceInit, canvas);
 
-    dispatchCanvasPointerClick(0.57, 0.825);
-    dispatchCanvasPointerClick(0.57, 0.88);
+    // Click green PLAY button on Score / Menu at rect.left + rect.width * 0.58, rect.top + rect.height * 0.84
+    dispatchCanvasPointerClick(0.58, 0.84);
 
-    setTimeout(() => {
+    startKeyupTimer = setTimeout(() => {
+      startKeyupTimer = null;
+      dispatchKeyEventToTargets('keyup', { ...spaceInit, allowSpaceRelease: true }, getGameCanvas() || canvas);
       window.__ssBlockUnitySpace = true;
-    }, 25);
+    }, 50);
   }
 
   function dispatchUnityKey({ key, code, keyCode }) {
@@ -622,14 +551,37 @@
     return radarCtx;
   }
 
+  function confirmUnityRunStarted(reason = 'poki_gameplay_start', nowMs = Date.now()) {
+    const alreadyActive = isRunning && window.__ssIsActuallyRunning;
+    isRunning = true;
+    window.__ssIsActuallyRunning = true;
+    window.__ssBlockUnitySpace = true;
+    frozenMs = 0;
+
+    stopUnityStartPipeline();
+    startMotionScanner();
+
+    const root = document.documentElement;
+    const betArmedAttr =
+      root && typeof root.getAttribute === 'function' ? root.getAttribute('data-ss-bet-armed') : null;
+    if (betArmedAttr === 'false') {
+      setRootClasses({ runActive: false, maskMenus: true });
+    } else {
+      setRootClasses({ runActive: true, maskMenus: false });
+    }
+
+    if (!alreadyActive || betArmedAttr === 'true') {
+      emitMainMessage('RUN_STARTED', { ts: nowMs, reason });
+    }
+  }
+
   /**
-   * 64x64 Motion, Modal, Save-Me/Score 9-point White Detector & 3-Lane Radar (80ms):
-   * - Checks 9 center points for white Save me! / Score sheet (R>210, G>210, B>210).
-   * - Captures clean 3D frame into #ss-3d-freeze-backdrop every 250ms when clean & running.
-   * - Immediately activates #ss-3d-freeze-backdrop on modal/pause detection.
-   * - Unfreezes ONLY once gameplayStart() fired AND center is clear of Score/Save me!.
+   * 64x64 Live Canvas Motion Detector, Modal Blocker & 3-Lane Radar (100ms):
+   * - Measures pixel difference across frames (`> 3%` = real 3D motion, no white Score sheet in center)
+   * - During STARTING: promotes slot to RUNNING only when Unity actually moves or gameplayStart() fires
+   * - During RUNNING: if motion stalls for > 300ms, emits UNITY_PAUSED_OR_MODAL to halt multiplier & item spawning
    */
-  function checkUnityMotionAndModals(rgbaData, nowMs = Date.now()) {
+  function checkCanvasMotion(rgbaData, nowMs = Date.now()) {
     if (!rgbaData || rgbaData.length < 64 * 64 * 4) {
       return null;
     }
@@ -644,47 +596,48 @@
     }
     const centerHasWhiteModal = whiteCenterPoints >= 2;
 
-    // 2. Check 3D world motion on y = 40..55
-    let roadPixels = 0;
-    let changedRoadPixels = 0;
-    const currentRoadSnapshot = new Uint8Array(64 * 16 * 3);
+    // 2. Measure full 64x64 frame pixel diff against previous snapshot (100ms interval)
+    const totalPixels = 64 * 64;
+    let changedPixels = 0;
+    const currentSnapshot = new Uint8Array(totalPixels * 3);
     let snapIdx = 0;
 
-    for (let y = 40; y <= 55; y++) {
-      for (let x = 0; x < 64; x++) {
-        const idx = (y * 64 + x) * 4;
-        const r = rgbaData[idx];
-        const g = rgbaData[idx + 1];
-        const b = rgbaData[idx + 2];
+    for (let i = 0; i < totalPixels; i++) {
+      const idx = i * 4;
+      const r = rgbaData[idx];
+      const g = rgbaData[idx + 1];
+      const b = rgbaData[idx + 2];
 
-        currentRoadSnapshot[snapIdx] = r;
-        currentRoadSnapshot[snapIdx + 1] = g;
-        currentRoadSnapshot[snapIdx + 2] = b;
+      currentSnapshot[snapIdx] = r;
+      currentSnapshot[snapIdx + 1] = g;
+      currentSnapshot[snapIdx + 2] = b;
 
-        if (prevRoadFrame) {
-          const diff =
-            Math.abs(r - prevRoadFrame[snapIdx]) +
-            Math.abs(g - prevRoadFrame[snapIdx + 1]) +
-            Math.abs(b - prevRoadFrame[snapIdx + 2]);
-          if (diff > 24) {
-            changedRoadPixels += 1;
-          }
+      if (prevMotionFrame) {
+        const diff =
+          Math.abs(r - prevMotionFrame[snapIdx]) +
+          Math.abs(g - prevMotionFrame[snapIdx + 1]) +
+          Math.abs(b - prevMotionFrame[snapIdx + 2]);
+        if (diff > 24) {
+          changedPixels += 1;
         }
-        roadPixels += 1;
-        snapIdx += 3;
       }
+      snapIdx += 3;
     }
 
-    const hasPrev = Boolean(prevRoadFrame);
-    prevRoadFrame = currentRoadSnapshot;
-    const diffRatio = hasPrev && roadPixels > 0 ? changedRoadPixels / roadPixels : 1;
+    const hasPrev = Boolean(prevMotionFrame);
+    const wasPrevClean = prevFrameCleanForMotion;
+    prevMotionFrame = currentSnapshot;
+    const diffRatio = hasPrev ? changedPixels / totalPixels : 0;
 
-    if (hasPrev && diffRatio < 0.015) {
-      frozenMs += 80;
+    const dt = lastMotionScanMs > 0 && nowMs > lastMotionScanMs ? Math.min(500, nowMs - lastMotionScanMs) : 100;
+    lastMotionScanMs = nowMs;
+
+    if (hasPrev && diffRatio <= 0.015) {
+      frozenMs += dt;
     } else {
       frozenMs = 0;
     }
-    const isFrozen = frozenMs > 160;
+    const isFrozen = isRunning && hasPrev && frozenMs > 300;
 
     // 3. Center modal check (x = 22..42, y = 16..48)
     let centerTotal = 0;
@@ -709,14 +662,16 @@
     const isBlueHoverboardModal = centerTotal > 0 && blueDialogPixels / centerTotal >= 0.35;
     const isWhiteMenuModal = centerHasWhiteModal || (centerTotal > 0 && whiteMenuPixels / centerTotal >= 0.42);
     const modalVisible = isBlueHoverboardModal || isWhiteMenuModal;
+    prevFrameCleanForMotion = !modalVisible;
 
     if (isBlueHoverboardModal) {
       clickHoverboardClose();
     }
 
-    if (isWhiteMenuModal || isBlueHoverboardModal) {
-      sawWhiteModalInTransition = true;
-      showFreezeBackdrop();
+    // Require two clean non-modal frames (~100ms apart) with > 3% pixel change before confirming motion start
+    const canvasMovingStart = hasPrev && wasPrevClean && diffRatio > 0.03 && !modalVisible;
+    if (waitingForUnityStart && !isRunning && canvasMovingStart) {
+      confirmUnityRunStarted('canvas_motion', nowMs);
     }
 
     const pausedOrModal = isFrozen || modalVisible;
@@ -730,14 +685,6 @@
       });
     } else if (isRunning) {
       window.__ssIsActuallyRunning = true;
-      sawWhiteModalInTransition = false;
-      captureCleanFreezeFrame(nowMs);
-      const root = document.documentElement;
-      const betArmedAttr = root && typeof root.getAttribute === 'function' ? root.getAttribute('data-ss-bet-armed') : null;
-      if (betArmedAttr !== 'false') {
-        hideFreezeBackdrop();
-      }
-      emitMainMessage('UNITY_CENTER_CLEAR', { ts: nowMs });
     }
 
     // 4. Gold coins & 3-lane obstacle radar
@@ -827,6 +774,7 @@
 
     const result = {
       motionActive: !pausedOrModal,
+      diffRatio,
       frozen: isFrozen,
       centerHasWhiteModal,
       modalDetected: modalVisible,
@@ -853,66 +801,86 @@
     if (!unityCanvas || !ctx || typeof ctx.drawImage !== 'function' || typeof ctx.getImageData !== 'function') {
       return null;
     }
+    if (Number(unityCanvas.width) === 0 || Number(unityCanvas.height) === 0) {
+      return null;
+    }
     try {
       ctx.drawImage(unityCanvas, 0, 0, 64, 64);
       const img = ctx.getImageData(0, 0, 64, 64);
-      return checkUnityMotionAndModals(img && img.data, Date.now());
+      return checkCanvasMotion(img && img.data, Date.now());
     } catch (_) {
       return null;
     }
   }
 
-  function stopRadarScanner() {
-    if (radarTimer !== null) {
-      clearInterval(radarTimer);
-      radarTimer = null;
+  function stopMotionScanner() {
+    if (motionPollingTimer !== null) {
+      clearInterval(motionPollingTimer);
+      motionPollingTimer = null;
     }
   }
 
-  function startRadarScanner() {
-    if (radarTimer !== null) {
+  function startMotionScanner() {
+    if (motionPollingTimer !== null) {
       return;
     }
-    prevRoadFrame = null;
+    prevMotionFrame = null;
+    prevFrameCleanForMotion = false;
+    lastMotionScanMs = 0;
     frozenMs = 0;
-    radarTimer = setInterval(() => {
-      if (!isRunning) {
-        stopRadarScanner();
+    runMotionAndRadarScan();
+    motionPollingTimer = setInterval(() => {
+      if (!isRunning && !waitingForUnityStart) {
+        stopMotionScanner();
         return;
       }
       runMotionAndRadarScan();
-    }, 80);
+    }, 100);
   }
 
-  function stopAutoSkipPipeline() {
+  function stopUnityStartPipeline() {
     waitingForUnityStart = false;
-    if (autoSkipTimer !== null) {
-      clearInterval(autoSkipTimer);
-      autoSkipTimer = null;
+    if (startUnityRunTimer !== null) {
+      clearInterval(startUnityRunTimer);
+      startUnityRunTimer = null;
+    }
+    if (!isRunning) {
+      stopMotionScanner();
     }
   }
 
   /**
-   * Under #ss-3d-freeze-backdrop, continuously advance Save me! -> Score -> PLAY
-   * every 450ms until PokiSDK.gameplayStart() confirms run start.
+   * Synchronized start pipeline:
+   * Repeatedly sends Space + PLAY click (0.58, 0.84) every 550ms until EITHER
+   * PokiSDK.gameplayStart() OR checkCanvasMotion() (>3% diff over 100ms, no white Score sheet) confirms real movement.
    */
-  function startAutoSkipPipeline() {
-    if (isRunning && window.__ssIsActuallyRunning) {
-      return;
-    }
+  function startUnityStartPipeline() {
     waitingForUnityStart = true;
-    if (autoSkipTimer !== null) {
+    startMotionScanner();
+
+    if (isRunning && window.__ssIsActuallyRunning) {
+      confirmUnityRunStarted('already_running', Date.now());
       return;
     }
-    autoSkipTimer = setInterval(() => {
-      if (isRunning && window.__ssIsActuallyRunning) {
-        stopAutoSkipPipeline();
+
+    if (startUnityRunTimer !== null) {
+      return;
+    }
+
+    let attempts = 0;
+    triggerUnityStartRun();
+    startUnityRunTimer = setInterval(() => {
+      if (!waitingForUnityStart || (isRunning && window.__ssIsActuallyRunning)) {
+        stopUnityStartPipeline();
         return;
       }
-      // Skip Save me! top-left dismiss / outside tap + trigger Score PLAY + HighScore Space
-      dispatchCanvasPointerClick(0.33, 0.27);
+      attempts += 1;
+      if (attempts >= 1) {
+        // Skip Save me! outside tap only after initial Space + PLAY attempt if still waiting
+        dispatchCanvasPointerClick(0.33, 0.27);
+      }
       triggerUnityStartRun();
-    }, 450);
+    }, 550);
   }
 
   function installConsoleAndUnityLoaderHooks() {
@@ -923,12 +891,10 @@
           const joined = args.map((a) => (typeof a === 'string' ? a : '')).join(' ').toLowerCase();
           if (joined.includes('needhoverboard') || joined.includes('need hoverboard')) {
             window.__ssIsActuallyRunning = false;
-            showFreezeBackdrop();
             clickHoverboardClose();
             emitMainMessage('UNITY_PAUSED_OR_MODAL', { ts: Date.now(), hoverboardModal: true });
           } else if (joined.includes('newhighscore') || joined.includes('new high score')) {
             window.__ssIsActuallyRunning = false;
-            showFreezeBackdrop();
             triggerUnityStartRun();
           }
         } catch (_) {
@@ -964,35 +930,16 @@
             result = originalFn.apply(targetObj, args);
           }
           emitMainMessage('GAME_LOADED');
-          startAutoSkipPipeline();
           return result;
         };
 
       case 'gameplayStart':
         return function hookedGameplayStart(...args) {
-          isRunning = true;
-          window.__ssIsActuallyRunning = true;
-          window.__ssBlockUnitySpace = true;
-          stopAutoSkipPipeline();
-          startRadarScanner();
-          const root = document.documentElement;
-          const betArmedAttr =
-            root && typeof root.getAttribute === 'function' ? root.getAttribute('data-ss-bet-armed') : null;
-          if (betArmedAttr === 'false') {
-            setRootClasses({ runActive: false, maskMenus: true, freezeActive: true });
-          } else {
-            // Only hide freeze backdrop if radar didn't flag a lingering Score sheet
-            if (!sawWhiteModalInTransition) {
-              hideFreezeBackdrop();
-            }
-            setRootClasses({ runActive: true, maskMenus: false });
-          }
-          let result;
+          confirmUnityRunStarted('poki_gameplay_start', Date.now());
           if (typeof originalFn === 'function') {
-            result = originalFn.apply(targetObj, args);
+            return originalFn.apply(targetObj, args);
           }
-          emitMainMessage('RUN_STARTED', { ts: Date.now(), awaitingClearCenter: sawWhiteModalInTransition });
-          return result;
+          return undefined;
         };
 
       case 'gameplayStop':
@@ -1000,12 +947,10 @@
           isRunning = false;
           window.__ssIsActuallyRunning = false;
           window.__ssBlockUnitySpace = true;
-          stopRadarScanner();
-          // 0ms synchronous freeze-frame activation to cover Save me! & Score!
-          showFreezeBackdrop();
-          setRootClasses({ runActive: false, maskMenus: true, freezeActive: true });
+          stopUnityStartPipeline();
+          stopMotionScanner();
+          setRootClasses({ runActive: false, maskMenus: true });
           emitMainMessage('RUN_CRASHED', { ts: Date.now(), reason: 'poki_gameplay_stop' });
-          startAutoSkipPipeline();
           if (typeof originalFn === 'function') {
             return originalFn.apply(targetObj, args);
           }
@@ -1106,23 +1051,14 @@
 
     if (data.action === 'TRIGGER_UNITY_START_RUN' || data.action === 'TRIGGER_UNITY_SPACE') {
       triggerUnityStartRun();
-    } else if (data.action === 'WAITING_FOR_UNITY_START') {
-      startAutoSkipPipeline();
-      triggerUnityStartRun();
-    } else if (data.action === 'SHOW_FREEZE_BACKDROP') {
-      showFreezeBackdrop();
-    } else if (data.action === 'HIDE_FREEZE_BACKDROP') {
-      if (isRunning && !sawWhiteModalInTransition) {
-        hideFreezeBackdrop();
-      }
+    } else if (data.action === 'WAITING_FOR_UNITY_START' || data.action === 'START_UNITY_RUN') {
+      startUnityStartPipeline();
+    } else if (data.action === 'STOP_UNITY_START_WAIT' || data.action === 'STOP_MENU_AUTOCLICK') {
+      stopUnityStartPipeline();
     } else if (data.action === 'TRIGGER_HOVERBOARD_CLOSE') {
       clickHoverboardClose();
     } else if (data.action === 'TRIGGER_UNITY_KEY') {
       dispatchUnityKey(data);
-    } else if (data.action === 'START_MENU_AUTOCLICK') {
-      startAutoSkipPipeline();
-    } else if (data.action === 'STOP_MENU_AUTOCLICK') {
-      stopAutoSkipPipeline();
     } else if (data.action === 'MUTE_UNITY_AUDIO') {
       muteUnityAudio();
     } else if (data.action === 'UNMUTE_UNITY_AUDIO') {
@@ -1132,10 +1068,8 @@
 
   window.__subwaySlotTriggerUnityStartRun = triggerUnityStartRun;
   window.__subwaySlotClickHoverboardClose = clickHoverboardClose;
-  window.__subwaySlotCaptureFreezeFrame = captureCleanFreezeFrame;
-  window.__subwaySlotShowFreezeBackdrop = showFreezeBackdrop;
-  window.__subwaySlotHideFreezeBackdrop = hideFreezeBackdrop;
-  window.__subwaySlotCheckMotionAndModals = checkUnityMotionAndModals;
+  window.__subwaySlotCheckCanvasMotion = checkCanvasMotion;
+  window.__subwaySlotCheckMotionAndModals = checkCanvasMotion;
   window.__subwaySlotRunRadarScan = runMotionAndRadarScan;
   window.__subwaySlotIsRunning = () => isRunning;
   window.__subwaySlotIsWaitingStart = () => waitingForUnityStart;

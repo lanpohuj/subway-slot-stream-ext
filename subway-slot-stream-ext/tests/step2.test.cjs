@@ -209,7 +209,6 @@ function createDomMock() {
       return elementsById.get(id) || null;
     },
     querySelector(selector) {
-      if (selector === '#ss-3d-freeze-backdrop') return elementsById.get('ss-3d-freeze-backdrop') || null;
       if (selector.includes('canvas')) return canvas;
       return null;
     }
@@ -349,13 +348,14 @@ function createCombinedSandbox() {
 function runTests() {
   console.log('Running Step 2 tests...');
 
-  // 1. Verify CSS: canvas pointer-events allowed during active run, blur(4px), 220px shield
+  // 1. Verify CSS: zero #ss-3d-freeze-backdrop, clean running canvas, backdrop-filter strictly when ended/idle
   const css = fs.readFileSync(CSS_PATH, 'utf8');
-  assert.match(css, /html\.ss-run-active\s+canvas:not\(#ss-3d-freeze-backdrop\)\s*\{[^}]*pointer-events:\s*auto\s*!important;/s);
-  assert.match(css, /#ss-casino-curtain\s*\{[^}]*backdrop-filter:\s*blur\(4px\)\s*!important;/s);
-  assert.match(css, /#ss-3d-freeze-backdrop\s*\{[^}]*filter:\s*blur\(3px\)\s+brightness\(0\.82\);/s);
+  assert.equal(/ss-3d-freeze-backdrop|ss-freeze-active/.test(css), false, 'CSS must not contain #ss-3d-freeze-backdrop');
+  assert.match(css, /html\.ss-run-active\s+canvas\s*\{[^}]*pointer-events:\s*auto\s*!important;/s);
+  assert.match(css, /#ss-casino-curtain\s*\{[^}]*background:\s*rgba\(9,\s*13,\s*22,\s*0\.78\);[^}]*backdrop-filter:\s*blur\(12px\);[^}]*pointer-events:\s*none;/s);
+  assert.match(css, /html\.ss-run-active\s+#ss-casino-curtain[^\{]*\{[^}]*display:\s*none\s*!important;[^}]*opacity:\s*0\s*!important;[^}]*backdrop-filter:\s*none\s*!important;/s);
   assert.match(css, /#ss-right-stats-shield\s*\{[^}]*width:\s*220px;[^}]*height:\s*175px;/s);
-  console.log('✓ slot-styles.css canvas single-click, #ss-3d-freeze-backdrop, blur(4px) & 220px shield verified');
+  console.log('✓ slot-styles.css live canvas, 0ms RUNNING curtain disable & blur(12px) end-card verified');
 
   // 2. Boot page-hook.js + content-slot.js
   const env = createCombinedSandbox();
@@ -365,6 +365,8 @@ function runTests() {
 
   const controller = env.sandbox.__subwaySlotController;
   const trackLayer = env.dom.document.getElementById('ss-track-items-layer');
+  const curtainEl = env.dom.document.getElementById('ss-casino-curtain');
+  assert.equal(env.dom.document.getElementById('ss-3d-freeze-backdrop'), null);
 
   env.windowObj.PokiSDK = {
     gameLoadingFinished() {},
@@ -372,27 +374,43 @@ function runTests() {
     gameplayStop() {}
   };
 
-  // Two-phase menu/score recovery sends SaveMe dismiss (0.33, 0.27), PLAY clicks (0.57, 0.825/0.88), and brief 25ms Space unlock
+  // On initial load, Unity does NOT run prematurely behind the curtain before bet
   env.windowObj.PokiSDK.gameLoadingFinished();
-  env.dom.canvas.dispatched.length = 0;
-  env.timers.advanceBy(500);
-  const clicks = env.dom.canvas.dispatched.filter((e) => e.type === 'click');
-  assert.ok(clicks.some((c) => c.clientX === 1000 * 0.57 && c.clientY === 600 * 0.825));
-  assert.ok(clicks.some((c) => c.clientX === 1000 * 0.57 && c.clientY === 600 * 0.88));
-  assert.equal(env.windowObj.__ssBlockUnitySpace, true, '__ssBlockUnitySpace must re-lock to true after 25ms');
+  assert.equal(controller.getState(), 'IDLE_MASKED');
+  assert.equal(controller.getStatus(), 'IDLE');
+  assert.equal(curtainEl.style.display, 'flex');
 
-  // Start run -> motionActive = true -> items visible and growing
+  // Clicking bet enters STARTING_RUN (1.00x, 0 items) and waits strictly for Unity start!
+  env.dom.canvas.dispatched.length = 0;
   env.dom.document.getElementById('ss-bet-start-btn').click();
+  assert.equal(controller.getState(), 'STARTING_RUN');
+  assert.equal(controller.getStatus(), 'STARTING');
+  assert.equal(controller.getCurrentMultiplier(), 1.0);
+  assert.equal(controller.getActiveTrackItems().length, 0);
+
+  // Advancing 600ms while Unity has NOT moved must NOT fake RUNNING_UNMASKED or grow multiplier!
+  env.timers.advanceBy(600);
+  assert.equal(controller.getState(), 'STARTING_RUN', 'Must NEVER enter RUNNING_UNMASKED before Unity moves or fires gameplayStart');
+  assert.equal(controller.getCurrentMultiplier(), 1.0, 'Multiplier must stay 1.00x while STARTING');
+  assert.ok(
+    env.dom.canvas.dispatched.filter((e) => e.type === 'click' && e.clientX === 1000 * 0.58 && e.clientY === 600 * 0.84).length >= 2,
+    'Must retry PLAY (0.58, 0.84) + Space every 550ms until Unity actually starts'
+  );
+
+  // PokiSDK.gameplayStart() fires -> immediately enters RUNNING_UNMASKED & hides curtain
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(controller.getState(), 'RUNNING_UNMASKED');
+  assert.equal(controller.getStatus(), 'RUNNING');
+  assert.equal(curtainEl.style.display, 'none', 'Curtain must be display:none immediately on RUNNING');
   assert.equal(controller.isMotionPaused(), false);
   assert.equal(trackLayer.style.display, 'block');
+  assert.equal(env.windowObj.__ssBlockUnitySpace, true);
 
   env.timers.advanceBy(1000);
   const multBeforePause = controller.getCurrentMultiplier();
   assert.ok(multBeforePause > 1.0);
 
-  // Simulate UNITY_PAUSED_OR_MODAL (e.g. frozen canvas / popup) -> track layer hides & multiplier freezes!
+  // Simulate >300ms frozen canvas -> track layer hides, spawner stops & multiplier freezes!
   const frozenBuf = new Uint8Array(64 * 64 * 4);
   for (let i = 0; i < frozenBuf.length; i += 4) {
     frozenBuf[i] = 155;
@@ -404,14 +422,17 @@ function runTests() {
   env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
   env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
   env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
 
-  assert.equal(controller.isMotionPaused(), true, 'Multiplier & items must pause when canvas freezes');
+  assert.equal(controller.isMotionPaused(), true, 'Multiplier & items must pause when canvas freezes >300ms');
   assert.equal(trackLayer.style.display, 'none', 'Items must be hidden immediately when Unity pauses');
 
-  env.timers.advanceBy(2000);
+  const itemsCountWhenPaused = controller.getActiveTrackItems().length;
+  env.timers.advanceBy(2500);
   assert.equal(controller.getCurrentMultiplier(), multBeforePause, 'Multiplier must NOT grow while Unity is paused');
+  assert.equal(controller.getActiveTrackItems().length, itemsCountWhenPaused, 'Must NOT spawn items while paused');
 
-  // Resume motion (different road strip) -> items & multiplier resume!
+  // Resume motion (different pixels) -> items & multiplier resume!
   const movingBuf = new Uint8Array(64 * 64 * 4);
   for (let y = 0; y < 64; y++) {
     for (let x = 0; x < 64; x++) {
@@ -425,14 +446,13 @@ function runTests() {
   env.windowObj.__subwaySlotCheckMotionAndModals(movingBuf);
   assert.equal(controller.isMotionPaused(), false);
   assert.equal(trackLayer.style.display, 'block');
-  console.log('✓ Motion-locked pause/resume (0 multiplier drift & instant hide on pause) verified');
+  console.log('✓ Motion-locked pause/resume (>300ms freeze -> 0 growth/0 spawn) verified');
 
-  // 3. Verify 64x64 Radar Auto-Bot (arrows only, zero Space, 1.2s crash restart via PLAY click)
+  // 3. Verify 64x64 Radar Auto-Bot & 1.2s auto-restart waiting for >3% canvas motion confirmation
   const autoPlayBtn = env.dom.document.getElementById('ss-auto-play-btn');
   autoPlayBtn.click();
   assert.equal(controller.getPlayerLane(), 1);
 
-  // Obstructed center lane (y = 32..42, x = 29..34) + gold coins on right lane (x = 38..42, y = 25..29)
   for (let y = 32; y <= 42; y++) {
     for (let x = 29; x <= 34; x++) {
       const idx = (y * 64 + x) * 4;
@@ -458,49 +478,45 @@ function runTests() {
     env.postedMessages.some((m) => m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowRight')
   );
 
-  // Crash -> 0ms freeze backdrop masks SaveMe -> 1.2s auto-restart enters WAITING_FOR_UNITY_START pipeline
-  const freezeBackdrop = env.dom.document.getElementById('ss-3d-freeze-backdrop');
+  // Crash -> CRASHED curtain -> 1.2s auto-restart enters STARTING_RUN -> stays STARTING until >3% canvas motion!
   env.windowObj.PokiSDK.gameplayStop();
   assert.equal(controller.getState(), 'CRASHED_MASKED');
-  assert.equal(freezeBackdrop.style.display, 'block', 'Freeze backdrop must activate immediately on crash');
-
-  // Simulate Score sheet still visible when auto-restart fires at 1.2s
-  const whiteSheetBuf = new Uint8Array(movingBuf);
-  for (let y = 14; y <= 50; y++) {
-    for (let x = 20; x <= 44; x++) {
-      const idx = (y * 64 + x) * 4;
-      whiteSheetBuf[idx] = 248;
-      whiteSheetBuf[idx + 1] = 248;
-      whiteSheetBuf[idx + 2] = 248;
-    }
-  }
-  env.windowObj.__subwaySlotCheckMotionAndModals(whiteSheetBuf);
+  assert.equal(controller.getStatus(), 'CRASHED');
+  assert.equal(curtainEl.style.display, 'flex');
 
   env.dom.canvas.dispatched.length = 0;
   env.timers.advanceBy(1200);
   assert.equal(controller.getState(), 'STARTING_RUN');
-  assert.ok(env.dom.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.57 && e.clientY === 600 * 0.825));
+  assert.ok(env.dom.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.58 && e.clientY === 600 * 0.84));
 
-  // Even if PokiSDK.gameplayStart fires early, freeze backdrop stays up while Score sheet is still in center
-  env.windowObj.PokiSDK.gameplayStart();
-  assert.equal(freezeBackdrop.style.display, 'block');
-  assert.equal(controller.getState(), 'STARTING_RUN');
-
-  // Once center radar sees open 3D rails without white Score sheet -> UNITY_CENTER_CLEAR reveals run!
-  const clearRunBuf = new Uint8Array(64 * 64 * 4);
-  for (let i = 0; i < clearRunBuf.length; i += 4) {
-    clearRunBuf[i] = 155;
-    clearRunBuf[i + 1] = 120;
-    clearRunBuf[i + 2] = 85;
-    clearRunBuf[i + 3] = 255;
+  // Verify canvas motion detector promotes STARTING -> RUNNING even without PokiSDK.gameplayStart()
+  const frameA = new Uint8Array(64 * 64 * 4);
+  const frameB = new Uint8Array(64 * 64 * 4);
+  for (let i = 0; i < frameA.length; i += 4) {
+    frameA[i] = 155;
+    frameA[i + 1] = 120;
+    frameA[i + 2] = 85;
+    frameA[i + 3] = 255;
+    frameB[i] = 155;
+    frameB[i + 1] = 120;
+    frameB[i + 2] = 85;
+    frameB[i + 3] = 255;
   }
-  env.windowObj.__subwaySlotCheckMotionAndModals(clearRunBuf);
+  for (let y = 36; y <= 55; y++) {
+    for (let x = 0; x < 64; x++) {
+      const idx = (y * 64 + x) * 4;
+      frameB[idx] = 205;
+    }
+  }
+  env.windowObj.__subwaySlotCheckCanvasMotion(frameA);
+  assert.equal(controller.getState(), 'STARTING_RUN');
+  env.windowObj.__subwaySlotCheckCanvasMotion(frameB);
   assert.equal(controller.getState(), 'RUNNING_UNMASKED');
-  assert.equal(freezeBackdrop.style.display, 'none');
+  assert.equal(curtainEl.style.display, 'none');
 
   autoPlayBtn.click();
-  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_MENU_AUTOCLICK' }, '*');
-  console.log('✓ 64x64 Radar Auto-Bot, freeze-backdrop Score shield & two-phase 450ms restart verified');
+  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
+  console.log('✓ 64x64 Radar Auto-Bot, synchronized 550ms restart & >3% motion reveal verified');
   console.log('ALL STEP 2 TESTS PASSED (100%)');
 }
 

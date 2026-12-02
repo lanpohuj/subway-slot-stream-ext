@@ -20,12 +20,11 @@
   ];
 
   const MULTIPLIER_POOL = [
-    { value: 1.20, tier: 'common', weight: 28 },
-    { value: 1.25, tier: 'common', weight: 24 },
-    { value: 1.50, tier: 'common', weight: 18 },
-    { value: 2.00, tier: 'rare', weight: 14 },
-    { value: 3.00, tier: 'rare', weight: 10 },
-    { value: 5.00, tier: 'jackpot', weight: 6 }
+    { value: 1.25, tier: 'common', weight: 28 },
+    { value: 1.50, tier: 'common', weight: 26 },
+    { value: 2.00, tier: 'rare', weight: 20 },
+    { value: 3.00, tier: 'rare', weight: 16 },
+    { value: 5.00, tier: 'jackpot', weight: 10 }
   ];
 
   const STATES = {
@@ -34,6 +33,14 @@
     RUNNING_UNMASKED: 'RUNNING_UNMASKED',
     CASHED_OUT_MASKED: 'CASHED_OUT_MASKED',
     CRASHED_MASKED: 'CRASHED_MASKED'
+  };
+
+  const STATUS_BY_STATE = {
+    IDLE_MASKED: 'IDLE',
+    STARTING_RUN: 'STARTING',
+    RUNNING_UNMASKED: 'RUNNING',
+    CASHED_OUT_MASKED: 'WIN',
+    CRASHED_MASKED: 'CRASHED'
   };
 
   const RISK_CONFIG = {
@@ -166,8 +173,16 @@
     setAttrSafe(document.documentElement, 'data-ss-bet-armed', armed ? 'true' : 'false');
   }
 
-  function setMaskState({ masked, runActive }) {
+  function setMaskState({ masked, runActive, status }) {
+    const resolvedStatus = status || STATUS_BY_STATE[currentPipelineState] || 'IDLE';
     const root = document.documentElement;
+    setAttrSafe(root, 'data-ss-status', resolvedStatus);
+    setAttrSafe(curtainEl, 'data-status', resolvedStatus);
+
+    if (curtainEl) {
+      setDisplaySafe(curtainEl, runActive === true || resolvedStatus === 'RUNNING' ? 'none' : 'flex');
+    }
+
     if (!root || !root.classList) {
       return;
     }
@@ -619,107 +634,7 @@
   }
 
   /**
-   * Build volumetric Subway Surfers style 3D SVG sprite (Star / Spray Can / Mystery Chest).
-   */
-  function buildSybo3DSpriteSvg(kind, tier) {
-    if (typeof document.createElementNS !== 'function') {
-      return null;
-    }
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    setAttrSafe(svg, 'viewBox', '0 0 120 110');
-    svg.setAttribute('class', 'ss-sprite-svg');
-
-    if (kind === 'cashout' || kind === 'exit') {
-      const boxFill = kind === 'cashout' ? '#f59e0b' : '#10b981';
-      const lidFill = kind === 'cashout' ? '#fde047' : '#6ee7b7';
-      const body = document.createElementNS(ns, 'rect');
-      body.setAttribute('x', '16');
-      body.setAttribute('y', '42');
-      body.setAttribute('width', '88');
-      body.setAttribute('height', '54');
-      body.setAttribute('rx', '12');
-      body.setAttribute('fill', boxFill);
-      body.setAttribute('stroke', '#090d16');
-      body.setAttribute('stroke-width', '6');
-
-      const lid = document.createElementNS(ns, 'polygon');
-      lid.setAttribute('points', '10,42 26,18 94,18 110,42');
-      lid.setAttribute('fill', lidFill);
-      lid.setAttribute('stroke', '#090d16');
-      lid.setAttribute('stroke-width', '6');
-      lid.setAttribute('stroke-linejoin', 'round');
-
-      const clasp = document.createElementNS(ns, 'rect');
-      clasp.setAttribute('x', '50');
-      clasp.setAttribute('y', '36');
-      clasp.setAttribute('width', '20');
-      clasp.setAttribute('height', '22');
-      clasp.setAttribute('rx', '4');
-      clasp.setAttribute('fill', '#ffffff');
-      clasp.setAttribute('stroke', '#090d16');
-      clasp.setAttribute('stroke-width', '5');
-
-      svg.appendChild(body);
-      svg.appendChild(lid);
-      svg.appendChild(clasp);
-      return svg;
-    }
-
-    if (tier === 'rare') {
-      // 3D Graffiti Spray Can
-      const body = document.createElementNS(ns, 'rect');
-      body.setAttribute('x', '34');
-      body.setAttribute('y', '30');
-      body.setAttribute('width', '52');
-      body.setAttribute('height', '68');
-      body.setAttribute('rx', '12');
-      body.setAttribute('fill', '#3b82f6');
-      body.setAttribute('stroke', '#090d16');
-      body.setAttribute('stroke-width', '6');
-
-      const shoulder = document.createElementNS(ns, 'polygon');
-      shoulder.setAttribute('points', '36,30 48,14 72,14 84,30');
-      shoulder.setAttribute('fill', '#e2e8f0');
-      shoulder.setAttribute('stroke', '#090d16');
-      shoulder.setAttribute('stroke-width', '5');
-
-      const nozzle = document.createElementNS(ns, 'rect');
-      nozzle.setAttribute('x', '52');
-      nozzle.setAttribute('y', '4');
-      nozzle.setAttribute('width', '16');
-      nozzle.setAttribute('height', '12');
-      nozzle.setAttribute('rx', '3');
-      nozzle.setAttribute('fill', '#67e8f9');
-      nozzle.setAttribute('stroke', '#090d16');
-      nozzle.setAttribute('stroke-width', '4');
-
-      svg.appendChild(body);
-      svg.appendChild(shoulder);
-      svg.appendChild(nozzle);
-      return svg;
-    }
-
-    // 3D Volumetric Star (Gold for common, Ruby for jackpot)
-    const starOuter = document.createElementNS(ns, 'polygon');
-    starOuter.setAttribute('points', '60,6 75,38 110,43 85,68 91,103 60,86 29,103 35,68 10,43 45,38');
-    starOuter.setAttribute('fill', tier === 'jackpot' ? '#ef4444' : '#fbbf24');
-    starOuter.setAttribute('stroke', '#090d16');
-    starOuter.setAttribute('stroke-width', '6');
-    starOuter.setAttribute('stroke-linejoin', 'round');
-
-    const starHighlight = document.createElementNS(ns, 'polygon');
-    starHighlight.setAttribute('points', '60,16 70,40 94,44 76,62 80,86 60,75 40,86 44,62 26,44 50,40');
-    starHighlight.setAttribute('fill', tier === 'jackpot' ? '#fca5a5' : '#fef08a');
-    starHighlight.setAttribute('opacity', '0.7');
-
-    svg.appendChild(starOuter);
-    svg.appendChild(starHighlight);
-    return svg;
-  }
-
-  /**
-   * Spawn a fixed-lane 3D rail item (x1.20..x5.00 or 💰 ЗАБРАТЬ! / 🚪 ВЫЙТИ! Mystery Box).
+   * Spawn a fixed-lane 3D rail capsule badge (x1.25..x5.00 or 💰 ЗАБРАТЬ / 🚪 ВЫЙТИ button).
    */
   function spawnTrackItem(options = {}) {
     if (!trackItemsLayerEl || typeof document.createElement !== 'function') {
@@ -736,9 +651,6 @@
         : hasUpperCoin
           ? latestRadarScan.upperCoinLane
           : Math.floor(Math.random() * 3);
-
-    const anchorXPercent =
-      hasUpperCoin && latestRadarScan.upperCoinLane === lane ? latestRadarScan.upperCoinXPercent : null;
 
     let kind = options.kind;
     if (!kind) {
@@ -769,32 +681,25 @@
     setAttrSafe(itemEl, 'data-lane', lane);
     setAttrSafe(itemEl, 'data-kind', kind);
 
-    const spriteWrapEl = document.createElement('div');
-    spriteWrapEl.className = 'ss-sprite-wrap';
-
-    const svgSprite = buildSybo3DSpriteSvg(kind, tier);
-    if (svgSprite) {
-      spriteWrapEl.appendChild(svgSprite);
-    }
-
     let labelEl = null;
     if (kind === 'cashout' || kind === 'exit') {
       const playBtnEl = document.createElement('div');
       playBtnEl.className = 'ss-pickup-play-btn';
-      playBtnEl.textContent = kind === 'cashout' ? '💰 ЗАБРАТЬ!' : '🚪 ВЫЙТИ!';
-      spriteWrapEl.appendChild(playBtnEl);
+      playBtnEl.textContent = kind === 'cashout' ? '💰 ЗАБРАТЬ' : '🚪 ВЫЙТИ';
+      itemEl.appendChild(playBtnEl);
       labelEl = playBtnEl;
     } else {
+      const badgeEl = document.createElement('div');
+      badgeEl.className = 'ss-multiplier-badge';
       labelEl = document.createElement('span');
       labelEl.className = 'ss-track-token-label';
       labelEl.textContent = `x${value.toFixed(2)}`;
-      spriteWrapEl.appendChild(labelEl);
+      badgeEl.appendChild(labelEl);
+      itemEl.appendChild(badgeEl);
     }
 
     const shadowEl = document.createElement('div');
     shadowEl.className = 'ss-track-shadow';
-
-    itemEl.appendChild(spriteWrapEl);
     itemEl.appendChild(shadowEl);
 
     if (kind === 'cashout' || kind === 'exit') {
@@ -804,12 +709,12 @@
       });
     }
 
-    const laneGeo = LANE_GEOMETRY[lane];
-    const initialLeft = anchorXPercent !== null ? anchorXPercent : laneGeo.startLeft;
+    const laneGeo = LANE_GEOMETRY[lane] || LANE_GEOMETRY[1];
+    const initialLeft = laneGeo.startLeft;
     if (itemEl.style) {
       itemEl.style.top = '38%';
       itemEl.style.left = `${initialLeft}%`;
-      itemEl.style.transform = 'translate(-50%, -50%) scale(0.28)';
+      itemEl.style.transform = 'translate(-50%, -50%) scale(0.45)';
     }
 
     trackItemsLayerEl.appendChild(itemEl);
@@ -820,13 +725,12 @@
       lane,
       value,
       tier,
-      anchorXPercent,
       spawnedAtMs: typeof options.spawnedAtMs === 'number' ? options.spawnedAtMs : nowMs,
       progress: 0,
       prevProgress: 0,
       topPercent: 38,
       leftPercent: initialLeft,
-      scale: 0.28,
+      scale: 0.45,
       resolved: false,
       collected: false,
       missed: false,
@@ -839,12 +743,13 @@
 
   function scheduleNextTrackSpawn() {
     clearTrackSpawner();
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return;
     }
     const delay = 1600 + Math.floor(Math.random() * 601);
     trackSpawnTimer = setTimeout(() => {
-      if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+      if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
+        trackSpawnTimer = null;
         return;
       }
       spawnTrackItem();
@@ -883,7 +788,8 @@
   }
 
   /**
-   * 60 FPS motion-locked rail interpolation with smooth lerp (no horizontal snapping).
+   * Smooth perspective movement along 3 fixed rails (top 38% scale 0.45 -> top 74% scale 1.05).
+   * Collects strictly at progress >= 0.88 on Jake's active lane.
    */
   function updateTrackItems(nowMs = Date.now()) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
@@ -894,19 +800,9 @@
     for (const item of activeTrackItems) {
       const progress = Math.max(0, (nowMs - item.spawnedAtMs) / TRACK_TRAVEL_MS);
       const laneGeo = LANE_GEOMETRY[item.lane] || LANE_GEOMETRY[1];
-      const topPercent = 38 + (77 - 38) * progress;
-      const baseLeft = laneGeo.startLeft + (laneGeo.endLeft - laneGeo.startLeft) * progress;
-
-      let targetLeft = baseLeft;
-      if (latestRadarScan && latestRadarScan.coinLane === item.lane && latestRadarScan.coinXPercent > 0) {
-        targetLeft = baseLeft * 0.55 + latestRadarScan.coinXPercent * 0.45;
-      } else if (item.anchorXPercent !== null) {
-        targetLeft = item.anchorXPercent + (laneGeo.endLeft - item.anchorXPercent) * progress;
-      }
-
-      // Smooth lerp eliminates any sudden horizontal jumps
-      const leftPercent = Number((item.leftPercent + (targetLeft - item.leftPercent) * 0.22).toFixed(2));
-      const scale = 0.28 + (1.12 - 0.28) * progress;
+      const topPercent = Number((38 + (74 - 38) * progress).toFixed(2));
+      const leftPercent = Number((laneGeo.startLeft + (laneGeo.endLeft - laneGeo.startLeft) * progress).toFixed(2));
+      const scale = Number((0.45 + (1.05 - 0.45) * progress).toFixed(3));
 
       item.prevProgress = item.progress;
       item.progress = progress;
@@ -915,9 +811,9 @@
       item.scale = scale;
 
       if (item.el && item.el.style) {
-        item.el.style.top = `${topPercent.toFixed(2)}%`;
-        item.el.style.left = `${leftPercent.toFixed(2)}%`;
-        item.el.style.transform = `translate(-50%, -50%) scale(${scale.toFixed(3)})`;
+        item.el.style.top = `${topPercent}%`;
+        item.el.style.left = `${leftPercent}%`;
+        item.el.style.transform = `translate(-50%, -50%) scale(${scale})`;
       }
 
       // Predictive bot steering ~500ms before arrival
@@ -925,7 +821,7 @@
         slotState.autoPlayEnabled &&
         !item.resolved &&
         progress >= 0.56 &&
-        progress < 0.85 &&
+        progress < 0.88 &&
         item.lane !== playerLane &&
         nowMs - lastPredictiveSteerMs >= 140
       ) {
@@ -940,8 +836,8 @@
       }
 
       const inPickupZone =
-        (progress >= 0.85 && progress <= 1.15) ||
-        (item.prevProgress < 0.85 && progress >= 0.85 && progress <= 1.25);
+        (progress >= 0.88 && progress <= 1.15) ||
+        (item.prevProgress < 0.88 && progress >= 0.88 && progress <= 1.25);
 
       if (!item.resolved && inPickupZone && playerLane === item.lane) {
         item.resolved = true;
@@ -1630,14 +1526,14 @@
 
   function prepareNextUnityRun() {
     clearPrepTimers();
-    postToMain('START_MENU_AUTOCLICK');
+    postToMain('STOP_UNITY_START_WAIT');
   }
 
   function enterRunningUnmasked() {
     clearStartFallbackTimer();
     clearPrepTimers();
     clearTrackItems();
-    postToMain('STOP_MENU_AUTOCLICK');
+    postToMain('STOP_UNITY_START_WAIT');
 
     currentPipelineState = STATES.RUNNING_UNMASKED;
     setBetArmedAttr(true);
@@ -1652,7 +1548,7 @@
     currentMultiplier = 1.0;
     nextExitSpawnAtMs = runStartMs + 8000 + Math.floor(Math.random() * 2001);
 
-    setMaskState({ masked: false, runActive: true });
+    setMaskState({ masked: false, runActive: true, status: 'RUNNING' });
     setDisplaySafe(trackItemsLayerEl, 'block');
     renderAllUI();
     startMultiplierLoop();
@@ -1664,7 +1560,9 @@
   }
 
   /**
-   * Seamless bet start: zero intermediate "ЗАПУСК ЗАБЕГА..." screen.
+   * Strict synchronized bet start:
+   * Enters STARTING_RUN (1.00x, zero growth, zero item spawning) and waits until
+   * page-hook.js confirms real Unity movement / PokiSDK.gameplayStart().
    */
   function startBetRun() {
     if (currentPipelineState === STATES.STARTING_RUN || currentPipelineState === STATES.RUNNING_UNMASKED) {
@@ -1688,35 +1586,21 @@
     stopMultiplierLoop();
 
     setBetArmedAttr(true);
+    currentPipelineState = STATES.STARTING_RUN;
     currentMultiplier = 1.0;
     runBonusMultiplier = 0;
     runLiveCredited = 0;
+    unityWorldMoving = false;
 
-    // Immediately lift curtain seamlessly without any flashing intermediate modal
-    setMaskState({ masked: false, runActive: true });
-    postToMain('UNMUTE_UNITY_AUDIO');
-
-    const unityAlreadyRunning =
-      backgroundSceneRunning || (typeof window.__subwaySlotIsRunning === 'function' && window.__subwaySlotIsRunning());
-
-    if (unityAlreadyRunning) {
-      backgroundSceneRunning = false;
-      postToMain('HIDE_FREEZE_BACKDROP');
-      enterRunningUnmasked();
-      return true;
+    setMaskState({ masked: true, runActive: false, status: 'STARTING' });
+    if (betStartBtnEl) {
+      betStartBtnEl.disabled = true;
+      betStartBtnEl.textContent = 'ЗАПУСК ЗАБЕГА...';
     }
-
-    currentPipelineState = STATES.STARTING_RUN;
     renderAllUI();
-    postToMain('SHOW_FREEZE_BACKDROP');
+
+    postToMain('UNMUTE_UNITY_AUDIO');
     postToMain('WAITING_FOR_UNITY_START');
-
-    startFallbackTimer = setTimeout(() => {
-      if (currentPipelineState === STATES.STARTING_RUN) {
-        enterRunningUnmasked();
-      }
-    }, 250);
-
     return true;
   }
 
@@ -1759,8 +1643,7 @@
 
     currentPipelineState = STATES.CASHED_OUT_MASKED;
     setBetArmedAttr(false);
-    setMaskState({ masked: true, runActive: false });
-    postToMain('SHOW_FREEZE_BACKDROP');
+    setMaskState({ masked: true, runActive: false, status: 'WIN' });
 
     renderCurtain({
       mode: 'win',
@@ -1910,6 +1793,7 @@
       }
       if (currentPipelineState === STATES.RUNNING_UNMASKED) {
         setDisplaySafe(trackItemsLayerEl, 'block');
+        scheduleNextTrackSpawn();
       }
     }
 
@@ -1969,6 +1853,7 @@
       unityWorldMoving = false;
       pausedStartedAtMs = nowMs;
     }
+    clearTrackSpawner();
     setDisplaySafe(trackItemsLayerEl, 'none');
   }
 
@@ -2002,6 +1887,7 @@
 
     if (type === 'GAME_LOADED') {
       if (currentPipelineState === STATES.IDLE_MASKED) {
+        setMaskState({ masked: true, runActive: false, status: 'IDLE' });
         renderCurtain({
           mode: 'idle',
           badge: 'ГОТОВ К ЗАБЕГУ',
@@ -2013,16 +1899,6 @@
           buttonDisabled: false
         });
         postToMain('MUTE_UNITY_AUDIO');
-        postToMain('START_MENU_AUTOCLICK');
-      }
-      return;
-    }
-
-    if (type === 'UNITY_CENTER_CLEAR') {
-      postToMain('HIDE_FREEZE_BACKDROP');
-      if (currentPipelineState === STATES.STARTING_RUN) {
-        backgroundSceneRunning = false;
-        enterRunningUnmasked();
       }
       return;
     }
@@ -2030,20 +1906,14 @@
     if (type === 'RUN_STARTED') {
       slotState.lastRunTs = ts || Date.now();
       persistState();
-      const awaitingClear = Boolean(data.awaitingClearCenter);
-      if (!awaitingClear) {
-        postToMain('HIDE_FREEZE_BACKDROP');
-      }
       if (currentPipelineState === STATES.STARTING_RUN) {
         clearStartFallbackTimer();
-        if (!awaitingClear) {
-          backgroundSceneRunning = false;
-          enterRunningUnmasked();
-        }
+        backgroundSceneRunning = false;
+        enterRunningUnmasked();
       } else if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
         backgroundSceneRunning = true;
         setBetArmedAttr(false);
-        setMaskState({ masked: true, runActive: false });
+        setMaskState({ masked: true, runActive: false, status: STATUS_BY_STATE[currentPipelineState] || 'IDLE' });
         postToMain('MUTE_UNITY_AUDIO');
       }
       return;
@@ -2055,17 +1925,17 @@
       clearTrackItems();
       stopMultiplierLoop();
       setBetArmedAttr(false);
-      setMaskState({ masked: true, runActive: false });
-      postToMain('SHOW_FREEZE_BACKDROP');
       slotState.lastCrashTs = ts || Date.now();
 
       if (currentPipelineState === STATES.CASHED_OUT_MASKED || currentPipelineState === STATES.IDLE_MASKED) {
+        setMaskState({ masked: true, runActive: false, status: STATUS_BY_STATE[currentPipelineState] });
         persistState();
         prepareNextUnityRun();
         return;
       }
 
       if (currentPipelineState === STATES.CRASHED_MASKED) {
+        setMaskState({ masked: true, runActive: false, status: 'CRASHED' });
         persistState();
         prepareNextUnityRun();
         return;
@@ -2081,6 +1951,7 @@
       pushHistoryMultiplier(crashedMult);
 
       currentPipelineState = STATES.CRASHED_MASKED;
+      setMaskState({ masked: true, runActive: false, status: 'CRASHED' });
       renderCurtain({
         mode: 'crash',
         badge: 'РАУНД ЗАВЕРШЁН',
@@ -2105,8 +1976,8 @@
   window.addEventListener('keydown', handleGlobalKeyDown, true);
 
   setBetArmedAttr(false);
-  setMaskState({ masked: true, runActive: false });
   ensureOverlayElements();
+  setMaskState({ masked: true, runActive: false, status: 'IDLE' });
   attachBodyObserverIfNeeded();
   initStorageState();
 
@@ -2121,6 +1992,7 @@
     LANE_GEOMETRY,
     formatMoney,
     getState: () => currentPipelineState,
+    getStatus: () => STATUS_BY_STATE[currentPipelineState] || 'IDLE',
     getPlayerLane: () => playerLane,
     getSlotState: () => ({ ...slotState, history: [...slotState.history] }),
     getCurrentMultiplier: () => currentMultiplier,
