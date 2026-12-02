@@ -138,6 +138,18 @@ function fillRect64(buf, x0, y0, x1, y1, r, g, b, a = 255) {
   }
 }
 
+function fillRectGrid(buf, w, x0, y0, x1, y1, r, g, b, a = 255) {
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const idx = (y * w + x) * 4;
+      buf[idx] = r;
+      buf[idx + 1] = g;
+      buf[idx + 2] = b;
+      buf[idx + 3] = a;
+    }
+  }
+}
+
 function createBrowserSandbox() {
   const timers = createTimerScheduler();
   const postedMessages = [];
@@ -528,6 +540,21 @@ async function runTests() {
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
   console.log('✓ 64x64 motion freeze (>300ms), blue Hoverboard modal killer & 3-lane radar verified');
+
+  // 6. Verify 96x54 Real-Time Gold Coin Cluster Extractor (R>235, G>=170 && G<=225, B<55, 22..52px scaling)
+  const buf96 = new Uint8Array(96 * 54 * 4);
+  fillRectGrid(buf96, 96, 0, 0, 95, 53, 155, 120, 85); // gravel world
+  fillRectGrid(buf96, 96, 36, 15, 38, 17, 245, 200, 20); // far left coin cluster
+  fillRectGrid(buf96, 96, 62, 34, 65, 38, 245, 195, 25); // close right coin cluster
+  const coinScan = env.windowObj.__subwaySlotCheckMotionAndModals(buf96, Date.now(), 96, 54);
+  assert.equal(coinScan.sampleWidth, 96);
+  assert.equal(coinScan.sampleHeight, 54);
+  assert.equal(coinScan.coinClusters.length, 2, 'Must detect both gold coin clusters');
+  assert.equal(coinScan.coinClusters[0].lane, 0);
+  assert.equal(coinScan.coinClusters[1].lane, 2);
+  assert.ok(coinScan.coinClusters[0].diameterPx >= 22 && coinScan.coinClusters[0].diameterPx < coinScan.coinClusters[1].diameterPx);
+  assert.ok(coinScan.coinClusters[1].diameterPx <= 52);
+  console.log('✓ 96x54 real-time coin cluster extraction & depth scaling (22..52px) verified');
   console.log('ALL STEP 1 TESTS PASSED (100%)');
 }
 

@@ -64,17 +64,20 @@
   let lastCoinEmitMs = 0;
   let lastCanvasDownMs = 0;
 
-  const RADAR_LANE_X_64 = [
-    { lane: 0, xMin: 20, xMax: 26 },
-    { lane: 1, xMin: 29, xMax: 34 },
-    { lane: 2, xMin: 37, xMax: 43 }
+  const SAMPLE_WIDTH = 96;
+  const SAMPLE_HEIGHT = 54;
+
+  const RADAR_LANE_RATIOS = [
+    { lane: 0, xMinRatio: 0.31, xMaxRatio: 0.415 },
+    { lane: 1, xMinRatio: 0.45, xMaxRatio: 0.54 },
+    { lane: 2, xMinRatio: 0.575, xMaxRatio: 0.68 }
   ];
 
-  // 9 center sampling points on 64x64 grid for white Save me! / Score sheet detection
-  const CENTER_9_POINTS = [
-    [24, 22], [32, 22], [40, 22],
-    [24, 30], [32, 30], [40, 30],
-    [24, 38], [32, 38], [40, 38]
+  // 9 center sampling points (ratios) for white Save me! / Score sheet detection
+  const CENTER_9_POINT_RATIOS = [
+    [0.375, 0.344], [0.50, 0.344], [0.625, 0.344],
+    [0.375, 0.469], [0.50, 0.469], [0.625, 0.469],
+    [0.375, 0.594], [0.50, 0.594], [0.625, 0.594]
   ];
 
   function emitMainMessage(type, extra = {}) {
@@ -128,7 +131,7 @@
   }
 
   function getGameCanvas() {
-    return document.querySelector('#canvas, #unity-canvas, canvas');
+    return document.querySelector('#canvas, #unity-canvas, canvas:not(#ss-ingame-2d-overlay)');
   }
 
   function seedInfiniteInventory() {
@@ -543,8 +546,8 @@
       return null;
     }
     radarCanvas = document.createElement('canvas');
-    radarCanvas.width = 64;
-    radarCanvas.height = 64;
+    radarCanvas.width = SAMPLE_WIDTH;
+    radarCanvas.height = SAMPLE_HEIGHT;
     if (typeof radarCanvas.getContext === 'function') {
       radarCtx = radarCanvas.getContext('2d', { willReadFrequently: true });
     }
@@ -559,7 +562,8 @@
     frozenMs = 0;
 
     stopUnityStartPipeline();
-    startMotionScanner();
+    stopMotionScanner();
+    startMotionScanner(33);
 
     const root = document.documentElement;
     const betArmedAttr =
@@ -575,29 +579,154 @@
     }
   }
 
+  function extractGoldCoinClusters(rgbaData, w, h) {
+    const total = w * h;
+    const goldMask = new Uint8Array(total);
+    const visited = new Uint8Array(total);
+    const yStart = Math.max(0, Math.floor(h * 0.22));
+    const yEnd = Math.min(h - 1, Math.floor(h * 0.89));
+    const xStart = Math.max(0, Math.floor(w * 0.20));
+    const xEnd = Math.min(w - 1, Math.floor(w * 0.80));
+
+    for (let y = yStart; y <= yEnd; y++) {
+      const yNorm = (y + 0.5) / h;
+      for (let x = xStart; x <= xEnd; x++) {
+        const xNorm = (x + 0.5) / w;
+        if (xNorm > 0.72 && yNorm < 0.34) continue;
+        if (xNorm < 0.26 && yNorm < 0.26) continue;
+        const pIdx = y * w + x;
+        const idx = pIdx * 4;
+        const r = rgbaData[idx];
+        const g = rgbaData[idx + 1];
+        const b = rgbaData[idx + 2];
+        if (r > 235 && g >= 170 && g <= 225 && b < 55) {
+          goldMask[pIdx] = 1;
+        }
+      }
+    }
+
+    const clusters = [];
+    const queue = [];
+    const dirs = [
+      [-1, -1], [0, -1], [1, -1],
+      [-1, 0],           [1, 0],
+      [-1, 1],  [0, 1],  [1, 1]
+    ];
+
+    for (let y = yStart; y <= yEnd; y++) {
+      for (let x = xStart; x <= xEnd; x++) {
+        const startIdx = y * w + x;
+        if (!goldMask[startIdx] || visited[startIdx]) {
+          continue;
+        }
+        visited[startIdx] = 1;
+        queue.length = 0;
+        queue.push(startIdx);
+
+        let head = 0;
+        let count = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let minX = x;
+        let maxX = x;
+        let minY = y;
+        let maxY = y;
+
+        while (head < queue.length) {
+          const cur = queue[head++];
+          const cx = cur % w;
+          const cy = Math.floor(cur / w);
+          count += 1;
+          sumX += cx;
+          sumY += cy;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+
+          for (const [dx, dy] of dirs) {
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx < xStart || nx > xEnd || ny < yStart || ny > yEnd) continue;
+            const nIdx = ny * w + nx;
+            if (goldMask[nIdx] && !visited[nIdx]) {
+              visited[nIdx] = 1;
+              queue.push(nIdx);
+            }
+          }
+        }
+
+        if (count >= 2 && count < total * 0.12) {
+          const xNorm = Number((((sumX / count) + 0.5) / w).toFixed(4));
+          const yNorm = Number((((sumY / count) + 0.5) / h).toFixed(4));
+          const depthT = Math.max(0, Math.min(1, (yNorm - 0.25) / 0.50));
+          const laneOffset = 0.035 + 0.055 * depthT;
+          const lane = xNorm < 0.50 - laneOffset ? 0 : xNorm > 0.50 + laneOffset ? 2 : 1;
+
+          const perspDiam = 22 + 30 * depthT;
+          const spanPx = Math.max(((maxX - minX + 1) / w) * 1280, ((maxY - minY + 1) / h) * 720) * 0.72;
+          const rawDiam = spanPx > 14 ? perspDiam * 0.7 + spanPx * 0.3 : perspDiam;
+          const diameterPx = Number(Math.max(22, Math.min(52, rawDiam)).toFixed(1));
+
+          clusters.push({
+            xNorm,
+            yNorm,
+            lane,
+            radiusPx: Number((diameterPx / 2).toFixed(1)),
+            diameterPx,
+            pixelCount: count
+          });
+        }
+      }
+    }
+
+    clusters.sort((a, b) => a.yNorm - b.yNorm);
+    return clusters.slice(0, 14);
+  }
+
   /**
-   * 64x64 Live Canvas Motion Detector, Modal Blocker & 3-Lane Radar (100ms):
-   * - Measures pixel difference across frames (`> 3%` = real 3D motion, no white Score sheet in center)
-   * - During STARTING: promotes slot to RUNNING only when Unity actually moves or gameplayStart() fires
-   * - During RUNNING: if motion stalls for > 300ms, emits UNITY_PAUSED_OR_MODAL to halt multiplier & item spawning
+   * 96x54 (and 64x64 test-compatible) Real-Time Unity Coin Cluster Tracker, Motion Detector & 3-Lane Radar:
+   * - Detects real gold coins (R>235, G>=170 && G<=225, B<55) with screen (xNorm, yNorm) & diameterPx (22..52px)
+   * - Confirms start ONLY after 2 clean frames (>3% pixel change, zero white Score sheet)
+   * - Pauses multiplier & overlay immediately if Unity stalls >300ms
    */
-  function checkCanvasMotion(rgbaData, nowMs = Date.now()) {
-    if (!rgbaData || rgbaData.length < 64 * 64 * 4) {
+  function checkCanvasMotion(rgbaData, nowMs = Date.now(), explicitW = 0, explicitH = 0) {
+    if (!rgbaData) {
+      return null;
+    }
+
+    let w = explicitW;
+    let h = explicitH;
+    if (!w || !h) {
+      if (rgbaData.length === SAMPLE_WIDTH * SAMPLE_HEIGHT * 4) {
+        w = SAMPLE_WIDTH;
+        h = SAMPLE_HEIGHT;
+      } else if (rgbaData.length >= 64 * 64 * 4) {
+        w = 64;
+        h = 64;
+      } else {
+        return null;
+      }
+    }
+    if (rgbaData.length < w * h * 4) {
       return null;
     }
 
     // 1. Check 9 center points for white Save me! / Score sheet
     let whiteCenterPoints = 0;
-    for (const [cx, cy] of CENTER_9_POINTS) {
-      const idx = (cy * 64 + cx) * 4;
+    for (const [rx, ry] of CENTER_9_POINT_RATIOS) {
+      const cx = Math.min(w - 1, Math.floor(w * rx));
+      const cy = Math.min(h - 1, Math.floor(h * ry));
+      const idx = (cy * w + cx) * 4;
       if (rgbaData[idx] > 210 && rgbaData[idx + 1] > 210 && rgbaData[idx + 2] > 210) {
         whiteCenterPoints += 1;
       }
     }
     const centerHasWhiteModal = whiteCenterPoints >= 2;
 
-    // 2. Measure full 64x64 frame pixel diff against previous snapshot (100ms interval)
-    const totalPixels = 64 * 64;
+    // 2. Measure full w x h frame pixel diff against previous snapshot
+    const totalPixels = w * h;
+    const sameDimPrev = prevMotionFrame && prevMotionFrame.length === totalPixels * 3;
     let changedPixels = 0;
     const currentSnapshot = new Uint8Array(totalPixels * 3);
     let snapIdx = 0;
@@ -612,7 +741,7 @@
       currentSnapshot[snapIdx + 1] = g;
       currentSnapshot[snapIdx + 2] = b;
 
-      if (prevMotionFrame) {
+      if (sameDimPrev) {
         const diff =
           Math.abs(r - prevMotionFrame[snapIdx]) +
           Math.abs(g - prevMotionFrame[snapIdx + 1]) +
@@ -624,7 +753,7 @@
       snapIdx += 3;
     }
 
-    const hasPrev = Boolean(prevMotionFrame);
+    const hasPrev = Boolean(sameDimPrev);
     const wasPrevClean = prevFrameCleanForMotion;
     prevMotionFrame = currentSnapshot;
     const diffRatio = hasPrev ? changedPixels / totalPixels : 0;
@@ -639,14 +768,18 @@
     }
     const isFrozen = isRunning && hasPrev && frozenMs > 300;
 
-    // 3. Center modal check (x = 22..42, y = 16..48)
+    // 3. Center modal check
     let centerTotal = 0;
     let blueDialogPixels = 0;
     let whiteMenuPixels = 0;
+    const cYMin = Math.floor(h * 0.25);
+    const cYMax = Math.floor(h * 0.75);
+    const cXMin = Math.floor(w * 0.34);
+    const cXMax = Math.floor(w * 0.66);
 
-    for (let y = 16; y <= 48; y++) {
-      for (let x = 22; x <= 42; x++) {
-        const idx = (y * 64 + x) * 4;
+    for (let y = cYMin; y <= cYMax; y++) {
+      for (let x = cXMin; x <= cXMax; x++) {
+        const idx = (y * w + x) * 4;
         const r = rgbaData[idx];
         const g = rgbaData[idx + 1];
         const b = rgbaData[idx + 2];
@@ -687,11 +820,18 @@
       window.__ssIsActuallyRunning = true;
     }
 
-    // 4. Gold coins & 3-lane obstacle radar
-    const laneStats = RADAR_LANE_X_64.map((cfg) => ({
+    // 4. Extract real gold coin clusters + 3-lane obstacle radar
+    const coinClusters = !modalVisible ? extractGoldCoinClusters(rgbaData, w, h) : [];
+
+    const yGoldMin = Math.floor(h * 0.37);
+    const yGoldMax = Math.floor(h * 0.66);
+    const yObsMin = Math.floor(h * 0.50);
+    const yUpperMax = Math.floor(h * 0.49);
+
+    const laneStats = RADAR_LANE_RATIOS.map((cfg) => ({
       lane: cfg.lane,
-      xMin: cfg.xMin,
-      xMax: cfg.xMax,
+      xMin: Math.floor(w * cfg.xMinRatio),
+      xMax: Math.floor(w * cfg.xMaxRatio),
       total: 0,
       obstacle: 0,
       lowObstacle: 0,
@@ -702,25 +842,25 @@
       goldXSum: 0
     }));
 
-    for (let y = 24; y <= 42; y++) {
+    for (let y = yGoldMin; y <= yGoldMax; y++) {
       for (const ls of laneStats) {
         for (let x = ls.xMin; x <= ls.xMax; x++) {
-          const idx = (y * 64 + x) * 4;
+          const idx = (y * w + x) * 4;
           const r = rgbaData[idx];
           const g = rgbaData[idx + 1];
           const b = rgbaData[idx + 2];
 
-          const isGold = r > 225 && g > 170 && b < 65;
+          const isGold = r > 235 && g >= 170 && g <= 225 && b < 55;
           if (isGold) {
             ls.goldCount += 1;
             ls.goldXSum += x;
-            if (y >= 24 && y <= 31) {
+            if (y <= yUpperMax) {
               ls.upperGoldCount += 1;
               ls.upperGoldXSum += x;
             }
           }
 
-          if (y >= 32 && y <= 42) {
+          if (y >= yObsMin) {
             ls.total += 1;
             if (isGold) continue;
             const isGravel = r >= 115 && r <= 200 && g >= 90 && g <= 160 && b >= 60 && b <= 125;
@@ -729,7 +869,7 @@
             const isSaturated = Math.max(r, g, b) - Math.min(r, g, b) > 55;
             if (isDark || isSaturated) {
               ls.obstacle += 1;
-              if (y >= 37) {
+              if (y >= Math.floor(h * 0.58)) {
                 ls.lowObstacle += 1;
               } else {
                 ls.highObstacle += 1;
@@ -753,12 +893,12 @@
       if (ls.goldCount >= 2 && ls.goldCount > bestGold) {
         bestGold = ls.goldCount;
         coinLane = ls.lane;
-        coinXPercent = Number((((ls.goldXSum / ls.goldCount) + 0.5) / 64 * 100).toFixed(2));
+        coinXPercent = Number((((ls.goldXSum / ls.goldCount) + 0.5) / w * 100).toFixed(2));
       }
       if (ls.upperGoldCount >= 2 && ls.upperGoldCount > bestUpperGold) {
         bestUpperGold = ls.upperGoldCount;
         upperCoinLane = ls.lane;
-        upperCoinXPercent = Number((((ls.upperGoldXSum / ls.upperGoldCount) + 0.5) / 64 * 100).toFixed(2));
+        upperCoinXPercent = Number((((ls.upperGoldXSum / ls.upperGoldCount) + 0.5) / w * 100).toFixed(2));
       }
       if (ls.total > 0 && ls.obstacle / ls.total >= 0.35) {
         obstacles[ls.lane] = true;
@@ -773,6 +913,8 @@
     }
 
     const result = {
+      sampleWidth: w,
+      sampleHeight: h,
       motionActive: !pausedOrModal,
       diffRatio,
       frozen: isFrozen,
@@ -785,7 +927,8 @@
       coinLane,
       coinXPercent,
       upperCoinLane,
-      upperCoinXPercent
+      upperCoinXPercent,
+      coinClusters
     };
 
     if (isRunning && !pausedOrModal) {
@@ -805,9 +948,9 @@
       return null;
     }
     try {
-      ctx.drawImage(unityCanvas, 0, 0, 64, 64);
-      const img = ctx.getImageData(0, 0, 64, 64);
-      return checkCanvasMotion(img && img.data, Date.now());
+      ctx.drawImage(unityCanvas, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+      const img = ctx.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
+      return checkCanvasMotion(img && img.data, Date.now(), SAMPLE_WIDTH, SAMPLE_HEIGHT);
     } catch (_) {
       return null;
     }
@@ -820,7 +963,7 @@
     }
   }
 
-  function startMotionScanner() {
+  function startMotionScanner(intervalMs = isRunning ? 33 : 100) {
     if (motionPollingTimer !== null) {
       return;
     }
@@ -835,7 +978,7 @@
         return;
       }
       runMotionAndRadarScan();
-    }, 100);
+    }, intervalMs);
   }
 
   function stopUnityStartPipeline() {
@@ -944,6 +1087,7 @@
 
       case 'gameplayStop':
         return function hookedGameplayStop(...args) {
+          const wasWaiting = waitingForUnityStart;
           isRunning = false;
           window.__ssIsActuallyRunning = false;
           window.__ssBlockUnitySpace = true;
@@ -951,6 +1095,9 @@
           stopMotionScanner();
           setRootClasses({ runActive: false, maskMenus: true });
           emitMainMessage('RUN_CRASHED', { ts: Date.now(), reason: 'poki_gameplay_stop' });
+          if (wasWaiting) {
+            startUnityStartPipeline();
+          }
           if (typeof originalFn === 'function') {
             return originalFn.apply(targetObj, args);
           }

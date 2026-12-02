@@ -12,20 +12,16 @@
   const DEFAULT_BALANCE = 1200;
   const DEFAULT_HISTORY = [1.42, 3.18, 1.15, 6.75, 2.04, 12.40, 1.88, 4.10];
 
-  const TRACK_TRAVEL_MS = 1250;
-  const LANE_GEOMETRY = [
-    { startLeft: 44.5, endLeft: 31.0 },
-    { startLeft: 50.0, endLeft: 50.0 },
-    { startLeft: 55.5, endLeft: 69.0 }
+  const MULTIPLIER_POOL = [
+    { value: 1.2, tier: 'common', weight: 32 },
+    { value: 1.5, tier: 'common', weight: 28 },
+    { value: 2.0, tier: 'rare', weight: 22 },
+    { value: 3.0, tier: 'rare', weight: 12 },
+    { value: 5.0, tier: 'jackpot', weight: 6 }
   ];
 
-  const MULTIPLIER_POOL = [
-    { value: 1.25, tier: 'common', weight: 28 },
-    { value: 1.50, tier: 'common', weight: 26 },
-    { value: 2.00, tier: 'rare', weight: 20 },
-    { value: 3.00, tier: 'rare', weight: 16 },
-    { value: 5.00, tier: 'jackpot', weight: 10 }
-  ];
+  const COIN_LOCK_MIN_MS = 1800;
+  const COIN_LOCK_MAX_MS = 2500;
 
   const STATES = {
     IDLE_MASKED: 'IDLE_MASKED',
@@ -74,15 +70,17 @@
   let currentPipelineState = STATES.IDLE_MASKED;
   let backgroundSceneRunning = false;
   let activeBet = 0;
+  let runBaseBalance = DEFAULT_BALANCE;
   let playerLane = 1;
   let runStartMs = 0;
   let runBonusMultiplier = 0;
   let runLiveCredited = 0;
   let currentMultiplier = 1.0;
 
-  let activeTrackItems = [];
-  let nextTrackItemId = 1;
-  let trackSpawnTimer = null;
+  let activeCoinTokens = [];
+  let activeCanvasSparks = [];
+  let nextCoinTokenId = 1;
+  let nextCoinLockAtMs = 0;
   let nextExitSpawnAtMs = 0;
   let exitSpawnToggle = false;
 
@@ -91,10 +89,11 @@
   let loopHandle = null;
   let loopUsesRaf = false;
   let botOpeningTimer = null;
+  let botOpeningJumpTimer = null;
   let botRestartTimer = null;
   let botManeuverTimer = null;
   let botStepCounter = 0;
-  let lastPredictiveSteerMs = 0;
+  let botSidePreferenceToggle = false;
   let latestRadarScan = null;
   let lastRadarSteerMs = 0;
   let unityWorldMoving = true;
@@ -116,7 +115,8 @@
   let walletCardEl = null;
   let balanceValueEl = null;
 
-  let trackItemsLayerEl = null;
+  let overlayCanvasEl = null;
+  let overlayCtx = null;
 
   let curtainEl = null;
   let curtainBadgeEl = null;
@@ -243,6 +243,10 @@
       clearTimeout(botOpeningTimer);
       botOpeningTimer = null;
     }
+    if (botOpeningJumpTimer !== null) {
+      clearTimeout(botOpeningJumpTimer);
+      botOpeningJumpTimer = null;
+    }
     if (botRestartTimer !== null) {
       clearTimeout(botRestartTimer);
       botRestartTimer = null;
@@ -250,13 +254,6 @@
     if (botManeuverTimer !== null) {
       clearTimeout(botManeuverTimer);
       botManeuverTimer = null;
-    }
-  }
-
-  function clearTrackSpawner() {
-    if (trackSpawnTimer !== null) {
-      clearTimeout(trackSpawnTimer);
-      trackSpawnTimer = null;
     }
   }
 
@@ -269,32 +266,29 @@
     }
   }
 
-  function clearTrackItems() {
-    clearTrackSpawner();
-    for (const item of activeTrackItems) {
-      removeElementSafe(item.el);
-    }
-    activeTrackItems = [];
-    if (trackItemsLayerEl) {
-      if (typeof trackItemsLayerEl.innerHTML === 'string') {
-        trackItemsLayerEl.innerHTML = '';
-      } else {
-        trackItemsLayerEl.textContent = '';
+  function clearOverlayAndCoins() {
+    activeCoinTokens = [];
+    activeCanvasSparks = [];
+    if (overlayCtx && overlayCanvasEl) {
+      const w = Number(overlayCanvasEl.width) || Number(window.innerWidth) || 1280;
+      const h = Number(overlayCanvasEl.height) || Number(window.innerHeight) || 720;
+      if (typeof overlayCtx.clearRect === 'function') {
+        overlayCtx.clearRect(0, 0, w, h);
       }
-      if (Array.isArray(trackItemsLayerEl.children)) {
-        trackItemsLayerEl.children.length = 0;
-      }
-      setDisplaySafe(trackItemsLayerEl, 'none');
     }
+    setDisplaySafe(overlayCanvasEl, 'none');
   }
 
   function persistState() {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
       return;
     }
+    const persistedBalance =
+      currentPipelineState === STATES.RUNNING_UNMASKED ? runBaseBalance : slotState.balance;
     chrome.storage.local.set({
       [STORAGE_KEY]: {
         ...slotState,
+        balance: persistedBalance,
         history: [...slotState.history]
       }
     });
@@ -331,6 +325,7 @@
             : 1.0,
         history: Array.isArray(saved.history) && saved.history.length > 0 ? saved.history.slice(0, 8) : [...DEFAULT_HISTORY]
       };
+      runBaseBalance = slotState.balance;
       displayedBalance = slotState.balance;
 
       renderAllUI();
@@ -392,7 +387,8 @@
     const effectiveNow = unityWorldMoving ? nowMs : pausedStartedAtMs;
     const elapsedSec = Math.max(0, effectiveNow - runStartMs - pausedTotalMs) / 1000;
     const riskCfg = RISK_CONFIG[slotState.risk] || RISK_CONFIG.x1;
-    const timeGrowth = (0.14 * elapsedSec + 0.045 * elapsedSec * elapsedSec) * riskCfg.timeRate * slotState.speedScale;
+    // Realistic baseline slot climb: +0.02x per second without pickups
+    const timeGrowth = 0.02 * elapsedSec * riskCfg.timeRate * slotState.speedScale;
     return Number((1 + timeGrowth).toFixed(2));
   }
 
@@ -406,6 +402,12 @@
     }
     const timeMult = computeTimeMultiplier(nowMs);
     return Number((activeBet * timeMult + runLiveCredited).toFixed(2));
+  }
+
+  function formatShortMultiplier(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return '1.2X';
+    return Number.isInteger(num) ? `${num}X` : `${Number(num.toFixed(1))}X`;
   }
 
   function triggerBalanceFlashAndCountUp(fromVal, toVal) {
@@ -594,18 +596,23 @@
     }
   }
 
-  function spawnPopupText(text, className = 'ss-money-popup', durationMs = 860) {
+  function spawnPopupText(text, className = 'ss-money-popup', durationMs = 850, leftPercent = null) {
     if (!popupLayerEl || typeof document.createElement !== 'function') {
-      return;
+      return null;
     }
     const popup = document.createElement('div');
     popup.className = className;
     popup.textContent = text;
+    if (typeof leftPercent === 'number' && popup.style) {
+      const safeLeft = Math.max(18, Math.min(82, Number(leftPercent)));
+      popup.style.left = `${safeLeft.toFixed(1)}%`;
+    }
     popupLayerEl.appendChild(popup);
 
     setTimeout(() => {
       removeElementSafe(popup);
     }, durationMs);
+    return popup;
   }
 
   function spawnSparkBurst() {
@@ -621,6 +628,24 @@
     }, 540);
   }
 
+  function spawnCanvasSparks(xPx, yPx, colorHex = '#fde047') {
+    const now = Date.now();
+    for (let i = 0; i < 12; i++) {
+      const angle = (Math.PI * 2 * i) / 12 + (Math.random() - 0.5) * 0.25;
+      const speed = 2.2 + Math.random() * 2.6;
+      activeCanvasSparks.push({
+        x: xPx,
+        y: yPx,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 1.2,
+        size: 3 + Math.random() * 3.5,
+        color: i % 2 === 0 ? colorHex : '#ffffff',
+        bornAtMs: now,
+        ttlMs: 420
+      });
+    }
+  }
+
   function rollMultiplierSpec() {
     const totalWeight = MULTIPLIER_POOL.reduce((acc, entry) => acc + entry.weight, 0);
     let r = Math.random() * totalWeight;
@@ -630,149 +655,303 @@
         return { value: entry.value, tier: entry.tier };
       }
     }
-    return { value: 1.25, tier: 'common' };
+    return { value: 1.2, tier: 'common' };
   }
 
-  /**
-   * Spawn a fixed-lane 3D rail capsule badge (x1.25..x5.00 or 💰 ЗАБРАТЬ / 🚪 ВЫЙТИ button).
-   */
-  function spawnTrackItem(options = {}) {
-    if (!trackItemsLayerEl || typeof document.createElement !== 'function') {
+  function ensureOverlayCanvasContext() {
+    if (!overlayCanvasEl) {
       return null;
     }
-    const nowMs = Date.now();
-    const hasUpperCoin =
-      latestRadarScan && typeof latestRadarScan.upperCoinLane === 'number' && latestRadarScan.upperCoinLane >= 0;
-
-    // Fix lane at spawn time; never jump lanes mid-flight
-    const lane =
-      typeof options.lane === 'number' && options.lane >= 0 && options.lane <= 2
-        ? options.lane
-        : hasUpperCoin
-          ? latestRadarScan.upperCoinLane
-          : Math.floor(Math.random() * 3);
-
-    let kind = options.kind;
-    if (!kind) {
-      if (nextExitSpawnAtMs > 0 && nowMs >= nextExitSpawnAtMs) {
-        exitSpawnToggle = !exitSpawnToggle;
-        kind = exitSpawnToggle ? 'cashout' : 'exit';
-        nextExitSpawnAtMs = nowMs + 8000 + Math.floor(Math.random() * 2001);
-      } else {
-        kind = 'multiplier';
-      }
+    if (!overlayCtx && typeof overlayCanvasEl.getContext === 'function') {
+      overlayCtx = overlayCanvasEl.getContext('2d');
     }
-
-    let value = 0;
-    let tier = kind;
-    if (kind === 'multiplier') {
-      if (typeof options.value === 'number') {
-        value = options.value;
-        tier = value >= 5 ? 'jackpot' : value >= 2 ? 'rare' : 'common';
-      } else {
-        const rolled = rollMultiplierSpec();
-        value = rolled.value;
-        tier = rolled.tier;
-      }
+    if (!overlayCtx) {
+      return null;
     }
-
-    const itemEl = document.createElement('div');
-    itemEl.className = `ss-track-item ss-item-${tier}`;
-    setAttrSafe(itemEl, 'data-lane', lane);
-    setAttrSafe(itemEl, 'data-kind', kind);
-
-    let labelEl = null;
-    if (kind === 'cashout' || kind === 'exit') {
-      const playBtnEl = document.createElement('div');
-      playBtnEl.className = 'ss-pickup-play-btn';
-      playBtnEl.textContent = kind === 'cashout' ? '💰 ЗАБРАТЬ' : '🚪 ВЫЙТИ';
-      itemEl.appendChild(playBtnEl);
-      labelEl = playBtnEl;
-    } else {
-      const badgeEl = document.createElement('div');
-      badgeEl.className = 'ss-multiplier-badge';
-      labelEl = document.createElement('span');
-      labelEl.className = 'ss-track-token-label';
-      labelEl.textContent = `x${value.toFixed(2)}`;
-      badgeEl.appendChild(labelEl);
-      itemEl.appendChild(badgeEl);
-    }
-
-    const shadowEl = document.createElement('div');
-    shadowEl.className = 'ss-track-shadow';
-    itemEl.appendChild(shadowEl);
-
-    if (kind === 'cashout' || kind === 'exit') {
-      itemEl.addEventListener('click', (e) => {
-        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-        triggerInGameCashout();
-      });
-    }
-
-    const laneGeo = LANE_GEOMETRY[lane] || LANE_GEOMETRY[1];
-    const initialLeft = laneGeo.startLeft;
-    if (itemEl.style) {
-      itemEl.style.top = '38%';
-      itemEl.style.left = `${initialLeft}%`;
-      itemEl.style.transform = 'translate(-50%, -50%) scale(0.45)';
-    }
-
-    trackItemsLayerEl.appendChild(itemEl);
-
-    const itemObj = {
-      id: nextTrackItemId++,
-      kind,
-      lane,
-      value,
-      tier,
-      spawnedAtMs: typeof options.spawnedAtMs === 'number' ? options.spawnedAtMs : nowMs,
-      progress: 0,
-      prevProgress: 0,
-      topPercent: 38,
-      leftPercent: initialLeft,
-      scale: 0.45,
-      resolved: false,
-      collected: false,
-      missed: false,
-      el: itemEl,
-      labelEl
-    };
-    activeTrackItems.push(itemObj);
-    return itemObj;
+    const w = Number(window.innerWidth) || 1280;
+    const h = Number(window.innerHeight) || 720;
+    if (overlayCanvasEl.width !== w) overlayCanvasEl.width = w;
+    if (overlayCanvasEl.height !== h) overlayCanvasEl.height = h;
+    return { ctx: overlayCtx, width: w, height: h };
   }
 
-  function scheduleNextTrackSpawn() {
-    clearTrackSpawner();
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
-      return;
+  function drawCircle(ctx, x, y, r, fillStyle, strokeStyle = null, lineWidth = 2) {
+    ctx.beginPath();
+    if (typeof ctx.arc === 'function') {
+      ctx.arc(x, y, Math.max(1, r), 0, Math.PI * 2);
     }
-    const delay = 1600 + Math.floor(Math.random() * 601);
-    trackSpawnTimer = setTimeout(() => {
-      if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
-        trackSpawnTimer = null;
-        return;
+    if (fillStyle) {
+      ctx.fillStyle = fillStyle;
+      if (typeof ctx.fill === 'function') ctx.fill();
+    }
+    if (strokeStyle) {
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = lineWidth;
+      if (typeof ctx.stroke === 'function') ctx.stroke();
+    }
+  }
+
+  function drawCoinMultiplierSprite(ctx, x, y, diameterPx, token) {
+    const r = Math.max(11, Math.min(26, diameterPx / 2));
+    const extrude = Math.max(3, Math.round(r * 0.22));
+    const val = Number(token.value) || 1.2;
+
+    let palette;
+    if (val >= 5.0) {
+      palette = {
+        halo: 'rgba(225, 29, 72, 0.42)',
+        edge: '#881337',
+        rim: '#facc15',
+        innerRing: '#fb7185',
+        faceTop: '#fb7185',
+        faceMid: '#e11d48',
+        faceBot: '#be123c',
+        text: '#ffffff'
+      };
+    } else if (val >= 2.0) {
+      palette = {
+        halo: 'rgba(56, 189, 248, 0.38)',
+        edge: '#0369a1',
+        rim: '#38bdf8',
+        innerRing: '#fb923c',
+        faceTop: '#38bdf8',
+        faceMid: '#0284c7',
+        faceBot: '#0369a1',
+        text: '#fde047'
+      };
+    } else {
+      palette = {
+        halo: 'rgba(250, 204, 21, 0.32)',
+        edge: '#b45309',
+        rim: '#f59e0b',
+        innerRing: '#fef08a',
+        faceTop: '#fef08a',
+        faceMid: '#fde047',
+        faceBot: '#eab308',
+        text: '#ffffff'
+      };
+    }
+
+    ctx.save();
+
+    // Soft ground shadow directly under coin
+    if (typeof ctx.ellipse === 'function') {
+      ctx.beginPath();
+      ctx.ellipse(x, y + r + extrude + 2, r * 0.85, Math.max(3, r * 0.28), 0, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+      ctx.fill();
+    }
+
+    // Soft outer booster halo
+    drawCircle(ctx, x, y, r * 1.25, palette.halo);
+
+    // 3D bottom extruded thickness edge
+    drawCircle(ctx, x, y + extrude, r, palette.edge, '#091e3a', 2.2);
+
+    // Front outer bezel
+    drawCircle(ctx, x, y, r, palette.rim, '#091e3a', 2.2);
+
+    // Radiant coin face
+    let faceFill = palette.faceMid;
+    if (typeof ctx.createLinearGradient === 'function') {
+      const grad = ctx.createLinearGradient(x, y - r, x, y + r);
+      grad.addColorStop(0, palette.faceTop);
+      grad.addColorStop(0.55, palette.faceMid);
+      grad.addColorStop(1, palette.faceBot);
+      faceFill = grad;
+    }
+    drawCircle(ctx, x, y, r * 0.82, faceFill, palette.innerRing, Math.max(1.5, r * 0.1));
+
+    // Cartoon top gloss crescent
+    drawCircle(ctx, x - r * 0.22, y - r * 0.25, r * 0.24, 'rgba(255, 255, 255, 0.52)');
+
+    // Crisp centered multiplier text (stroke BEFORE fill so glyphs are bright & clean)
+    const label = token.label || formatShortMultiplier(val);
+    const fontSize = Math.max(9, Math.min(20, Math.round(r * 0.82)));
+    ctx.font = `900 ${fontSize}px "Titan One", "Lilita One", "Rubik", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = '#091e3a';
+    ctx.lineWidth = Math.max(2.5, r * 0.24);
+    ctx.strokeText(label, x, y + 1);
+    ctx.fillStyle = palette.text;
+    ctx.fillText(label, x, y + 1);
+
+    ctx.restore();
+  }
+
+  function drawCashBoosterSprite(ctx, x, y, diameterPx, nowMs) {
+    const r = Math.max(12, Math.min(26, diameterPx / 2));
+    const extrude = Math.max(3, Math.round(r * 0.22));
+    const pulse = 1 + 0.08 * Math.sin(nowMs / 160);
+
+    ctx.save();
+
+    // Rotating glowing emerald/gold booster halo
+    drawCircle(ctx, x, y, r * 1.36 * pulse, 'rgba(74, 222, 128, 0.34)');
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate((nowMs / 550) % (Math.PI * 2));
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 2;
+    if (typeof ctx.setLineDash === 'function') {
+      ctx.setLineDash([4, 4]);
+    }
+    drawCircle(ctx, 0, 0, r * 1.24, null, '#fde047', 2);
+    ctx.restore();
+
+    // 3D emerald booster disk
+    drawCircle(ctx, x, y + extrude, r, '#14532d', '#091e3a', 2.2);
+    drawCircle(ctx, x, y, r, '#fde047', '#091e3a', 2.2);
+
+    let shieldFill = '#16a34a';
+    if (typeof ctx.createLinearGradient === 'function') {
+      const grad = ctx.createLinearGradient(x, y - r, x, y + r);
+      grad.addColorStop(0, '#4ade80');
+      grad.addColorStop(0.55, '#16a34a');
+      grad.addColorStop(1, '#15803d');
+      shieldFill = grad;
+    }
+    drawCircle(ctx, x, y, r * 0.84, shieldFill, '#bbf7d0', 1.5);
+
+    const fontSize = Math.max(8, Math.min(14, Math.round(r * 0.56)));
+    ctx.font = `900 ${fontSize}px "Titan One", "Lilita One", "Rubik", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = '#091e3a';
+    ctx.lineWidth = Math.max(2.2, r * 0.22);
+    ctx.strokeText('CASH', x, y + 1);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('CASH', x, y + 1);
+
+    ctx.restore();
+  }
+
+  function renderOverlayCanvas(nowMs = Date.now()) {
+    const info = ensureOverlayCanvasContext();
+    if (!info) {
+      return false;
+    }
+    const { ctx, width, height } = info;
+    if (typeof ctx.clearRect === 'function') {
+      ctx.clearRect(0, 0, width, height);
+    }
+
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
+      return false;
+    }
+
+    for (const token of activeCoinTokens) {
+      if (token.resolved) continue;
+      const x = Number((token.xNorm * width).toFixed(1));
+      const y = Number((token.yNorm * height).toFixed(1));
+      const diameter = Math.max(22, Math.min(52, Number(token.diameterPx) || 34));
+      if (token.kind === 'cashout' || token.kind === 'exit') {
+        drawCashBoosterSprite(ctx, x, y, diameter, nowMs);
+      } else {
+        drawCoinMultiplierSprite(ctx, x, y, diameter, token);
       }
-      spawnTrackItem();
-      scheduleNextTrackSpawn();
-    }, delay);
+    }
+
+    const aliveSparks = [];
+    for (const sp of activeCanvasSparks) {
+      const age = nowMs - sp.bornAtMs;
+      if (age >= sp.ttlMs) continue;
+      const t = age / sp.ttlMs;
+      const px = sp.x + sp.vx * (age / 16);
+      const py = sp.y + sp.vy * (age / 16);
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - t);
+      drawCircle(ctx, px, py, sp.size * (1 - t * 0.5), sp.color, '#091e3a', 1);
+      ctx.restore();
+      aliveSparks.push(sp);
+    }
+    activeCanvasSparks = aliveSparks;
+    return true;
+  }
+
+  function rollLockedCoinSpec(nowMs = Date.now()) {
+    if (nextExitSpawnAtMs > 0 && nowMs >= nextExitSpawnAtMs) {
+      exitSpawnToggle = !exitSpawnToggle;
+      nextExitSpawnAtMs = nowMs + 8000 + Math.floor(Math.random() * 2001);
+      return {
+        kind: exitSpawnToggle ? 'cashout' : 'exit',
+        value: 0,
+        tier: 'cashout',
+        label: 'CASH'
+      };
+    }
+    const rolled = rollMultiplierSpec();
+    return {
+      kind: 'multiplier',
+      value: rolled.value,
+      tier: rolled.tier,
+      label: formatShortMultiplier(rolled.value)
+    };
+  }
+
+  function lockCoinToken(cluster, options = {}, nowMs = Date.now()) {
+    if (!cluster) return null;
+    const spec =
+      typeof options.value === 'number' || options.kind
+        ? {
+            kind: options.kind || 'multiplier',
+            value: typeof options.value === 'number' ? options.value : 1.5,
+            tier: (options.value || 1.5) >= 5 ? 'jackpot' : (options.value || 1.5) >= 2 ? 'rare' : 'common',
+            label: options.kind === 'cashout' || options.kind === 'exit' ? 'CASH' : formatShortMultiplier(options.value || 1.5)
+          }
+        : rollLockedCoinSpec(nowMs);
+
+    const token = {
+      id: nextCoinTokenId++,
+      kind: spec.kind,
+      value: spec.value,
+      tier: spec.tier,
+      label: spec.label,
+      xNorm: Number(cluster.xNorm) || 0.5,
+      yNorm: Number(cluster.yNorm) || 0.35,
+      lane: typeof cluster.lane === 'number' ? cluster.lane : 1,
+      diameterPx: Math.max(22, Math.min(52, Number(cluster.diameterPx) || 26)),
+      spawnedAtMs: nowMs,
+      lastMatchedMs: nowMs,
+      resolved: false,
+      collected: false,
+      missed: false
+    };
+    activeCoinTokens.push(token);
+    return token;
   }
 
   /**
-   * Immediately credit multiplier reward to live balance during the run (NO run interruption!).
+   * Immediately credit multiplier pickup reward (reward = bet * (X - 1)) in real time.
    */
   function onMultiplierPickedUp(item, nowMs = Date.now()) {
+    const val = Number(item && item.value) || 1.2;
+    const bonusDelta = Number(Math.max(0.05, val - 1).toFixed(2));
     const prevBalance = slotState.balance;
-    const reward = Number((activeBet * item.value).toFixed(2));
+    const reward = Number((activeBet * bonusDelta).toFixed(2));
 
     slotState.balance = Number((slotState.balance + reward).toFixed(2));
     runLiveCredited = Number((runLiveCredited + reward).toFixed(2));
-    runBonusMultiplier = Number((runBonusMultiplier + item.value).toFixed(2));
+    runBonusMultiplier = Number((runBonusMultiplier + bonusDelta).toFixed(2));
     currentMultiplier = computeCurrentMultiplier(nowMs);
     persistState();
 
+    const screenW = Number(window.innerWidth) || 1280;
+    const screenH = Number(window.innerHeight) || 720;
+    const xPct = typeof item.xNorm === 'number' ? item.xNorm * 100 : playerLane === 0 ? 33 : playerLane === 2 ? 67 : 50;
+    const yPx = typeof item.yNorm === 'number' ? item.yNorm * screenH : screenH * 0.68;
+    const xPx = (xPct / 100) * screenW;
+
     triggerBalanceFlashAndCountUp(prevBalance, slotState.balance);
     spawnSparkBurst();
-    spawnPopupText(`+${formatMoney(reward)} (x${item.value.toFixed(2)})`, 'ss-money-popup', 920);
+    spawnCanvasSparks(xPx, yPx, val >= 2 ? '#4ade80' : '#fde047');
+
+    const shortLabel = formatShortMultiplier(val);
+    const cls = val >= 2 ? 'ss-money-popup is-high' : 'ss-money-popup';
+    spawnPopupText(`${shortLabel}! +${formatMoney(reward)}`, cls, 850, xPct);
     playCoinChime();
   }
 
@@ -781,92 +960,129 @@
       return false;
     }
     const totalWin = computeTotalRunWin(Date.now());
+    const screenW = Number(window.innerWidth) || 1280;
+    const screenH = Number(window.innerHeight) || 720;
     spawnSparkBurst();
-    spawnPopupText(`ВЫХОД УСПЕШЕН! +${formatMoney(totalWin)}`, 'ss-cashout-banner', 1100);
+    spawnCanvasSparks(screenW * 0.5, screenH * 0.68, '#4ade80');
+    spawnPopupText(`CASH! +${formatMoney(totalWin)}`, 'ss-cashout-banner', 1100);
     playCoinChime();
     return cashOutRun();
   }
 
+  function collectCoinToken(token, nowMs = Date.now()) {
+    if (!token || token.resolved) {
+      return false;
+    }
+    token.resolved = true;
+    token.collected = true;
+    const idx = activeCoinTokens.indexOf(token);
+    if (idx !== -1) {
+      activeCoinTokens.splice(idx, 1);
+    }
+    if (token.kind === 'cashout' || token.kind === 'exit') {
+      triggerInGameCashout();
+      return true;
+    }
+    onMultiplierPickedUp(token, nowMs);
+    renderWalletAndLiveMetrics();
+    renderBottomDeck();
+    return true;
+  }
+
   /**
-   * Smooth perspective movement along 3 fixed rails (top 38% scale 0.45 -> top 74% scale 1.05).
-   * Collects strictly at progress >= 0.88 on Jake's active lane.
+   * Lock onto 1 real Unity coin cluster every 1.8 - 2.5s and follow its exact (xNorm, yNorm, diameterPx).
    */
-  function updateTrackItems(nowMs = Date.now()) {
+  function syncCoinsWithRadar(coinClusters, nowMs = Date.now()) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return;
     }
+    const clusters = Array.isArray(coinClusters) ? coinClusters : [];
+    const usedIndices = new Set();
+    const nextTokens = [];
 
-    const survivors = [];
-    for (const item of activeTrackItems) {
-      const progress = Math.max(0, (nowMs - item.spawnedAtMs) / TRACK_TRAVEL_MS);
-      const laneGeo = LANE_GEOMETRY[item.lane] || LANE_GEOMETRY[1];
-      const topPercent = Number((38 + (74 - 38) * progress).toFixed(2));
-      const leftPercent = Number((laneGeo.startLeft + (laneGeo.endLeft - laneGeo.startLeft) * progress).toFixed(2));
-      const scale = Number((0.45 + (1.05 - 0.45) * progress).toFixed(3));
+    for (const token of activeCoinTokens) {
+      if (token.resolved) continue;
 
-      item.prevProgress = item.progress;
-      item.progress = progress;
-      item.topPercent = topPercent;
-      item.leftPercent = leftPercent;
-      item.scale = scale;
-
-      if (item.el && item.el.style) {
-        item.el.style.top = `${topPercent}%`;
-        item.el.style.left = `${leftPercent}%`;
-        item.el.style.transform = `translate(-50%, -50%) scale(${scale})`;
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < clusters.length; i++) {
+        if (usedIndices.has(i)) continue;
+        const c = clusters[i];
+        const dx = Math.abs(c.xNorm - token.xNorm);
+        const dy = c.yNorm - token.yNorm;
+        if (dx <= 0.14 && dy >= -0.08 && dy <= 0.28) {
+          const dist = dx + Math.abs(dy);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
       }
 
-      // Predictive bot steering ~500ms before arrival
-      if (
-        slotState.autoPlayEnabled &&
-        !item.resolved &&
-        progress >= 0.56 &&
-        progress < 0.88 &&
-        item.lane !== playerLane &&
-        nowMs - lastPredictiveSteerMs >= 140
-      ) {
-        lastPredictiveSteerMs = nowMs;
-        const stepCmd = item.lane < playerLane ? BOT_KEY_MAP.left : BOT_KEY_MAP.right;
-        switchLane(stepCmd.laneDelta);
-        postToMain('TRIGGER_UNITY_KEY', {
-          key: stepCmd.key,
-          code: stepCmd.code,
-          keyCode: stepCmd.keyCode
-        });
-      }
+      if (bestIdx !== -1) {
+        usedIndices.add(bestIdx);
+        const matched = clusters[bestIdx];
+        token.xNorm = matched.xNorm;
+        token.yNorm = matched.yNorm;
+        token.lane = matched.lane;
+        token.diameterPx = matched.diameterPx;
+        token.lastMatchedMs = nowMs;
 
-      const inPickupZone =
-        (progress >= 0.88 && progress <= 1.15) ||
-        (item.prevProgress < 0.88 && progress >= 0.88 && progress <= 1.25);
-
-      if (!item.resolved && inPickupZone && playerLane === item.lane) {
-        item.resolved = true;
-        item.collected = true;
-        removeElementSafe(item.el);
-
-        if (item.kind === 'cashout' || item.kind === 'exit') {
-          triggerInGameCashout();
-          return;
+        if (token.lane === playerLane && (token.yNorm >= 0.64 || (token.diameterPx >= 42 && token.yNorm >= 0.60)) && token.yNorm <= 0.85) {
+          token.resolved = true;
+          token.collected = true;
+          if (token.kind === 'cashout' || token.kind === 'exit') {
+            activeCoinTokens = [];
+            triggerInGameCashout();
+            return;
+          }
+          onMultiplierPickedUp(token, nowMs);
+          continue;
         }
 
-        onMultiplierPickedUp(item, nowMs);
-        continue;
-      }
+        if (token.yNorm > 0.83) {
+          token.resolved = true;
+          token.missed = true;
+          continue;
+        }
 
-      if (!item.resolved && progress > 1.15) {
-        item.resolved = true;
-        item.missed = true;
-      }
+        nextTokens.push(token);
+      } else {
+        // If Unity consumed this coin right at Jake's hitbox on Jake's active lane -> credit pickup!
+        if (token.lane === playerLane && token.yNorm >= 0.56 && token.yNorm <= 0.84) {
+          token.resolved = true;
+          token.collected = true;
+          if (token.kind === 'cashout' || token.kind === 'exit') {
+            activeCoinTokens = [];
+            triggerInGameCashout();
+            return;
+          }
+          onMultiplierPickedUp(token, nowMs);
+          continue;
+        }
 
-      if (progress > 1.38) {
-        removeElementSafe(item.el);
-        continue;
-      }
+        if (nowMs - token.lastMatchedMs > 180) {
+          token.resolved = true;
+          token.missed = true;
+          continue;
+        }
 
-      survivors.push(item);
+        nextTokens.push(token);
+      }
     }
 
-    activeTrackItems = survivors;
+    activeCoinTokens = nextTokens;
+
+    if (activeCoinTokens.length === 0 && nowMs >= nextCoinLockAtMs && clusters.length > 0) {
+      const candidates = clusters.filter((c) => c.yNorm >= 0.24 && c.yNorm <= 0.56);
+      const chosen = candidates.length > 0 ? candidates[0] : clusters.find((c) => c.yNorm < 0.60);
+      if (chosen) {
+        lockCoinToken(chosen, {}, nowMs);
+        nextCoinLockAtMs = nowMs + COIN_LOCK_MIN_MS + Math.floor(Math.random() * (COIN_LOCK_MAX_MS - COIN_LOCK_MIN_MS + 1));
+      }
+    }
+
+    renderOverlayCanvas(nowMs);
   }
 
   function checkExplicitAutoCashout(nowMs = Date.now()) {
@@ -885,11 +1101,10 @@
       return;
     }
     currentMultiplier = computeCurrentMultiplier(nowMs);
-    updateTrackItems(nowMs);
+    renderOverlayCanvas(nowMs);
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return;
     }
-    currentMultiplier = computeCurrentMultiplier(nowMs);
     renderWalletAndLiveMetrics();
     renderBottomDeck();
     checkExplicitAutoCashout(nowMs);
@@ -953,9 +1168,10 @@
   }
 
   /**
-   * Smart survival + multiplier-seeking Auto-Play Bot:
-   * - 800ms after RUN_STARTED: clears guaranteed opening barrier via ArrowUp / side lane dodge.
-   * - Every 420-580ms: alternates lane alignment onto target multiplier with preventive jumps/rolls.
+   * Survival + Coin-Seeking Auto-Play Bot:
+   * - 600ms after RUN_STARTED: immediately leaves dangerous center lane (ArrowLeft or ArrowRight)
+   * - 400ms later (1000ms): executes ArrowUp jump to clear early barrier
+   * - Continuously avoids dark/red/blue train obstacles and steers toward gold coins
    */
   function startBotPlayLoop() {
     clearBotTimers();
@@ -970,58 +1186,40 @@
       if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
         return;
       }
-      const openingCmd = playerLane === 1 ? BOT_KEY_MAP.up : BOT_KEY_MAP.right;
-      postToMain('TRIGGER_UNITY_KEY', {
-        key: openingCmd.key,
-        code: openingCmd.code,
-        keyCode: openingCmd.keyCode
-      });
-    }, 800);
 
-    const scheduleNextManeuver = () => {
-      if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
-        botManeuverTimer = null;
-        return;
+      botSidePreferenceToggle = !botSidePreferenceToggle;
+      let sideCmd = botSidePreferenceToggle ? BOT_KEY_MAP.left : BOT_KEY_MAP.right;
+      if (latestRadarScan && latestRadarScan.lanesOpen) {
+        if (latestRadarScan.coinLane === 0 && latestRadarScan.lanesOpen[0]) {
+          sideCmd = BOT_KEY_MAP.left;
+        } else if (latestRadarScan.coinLane === 2 && latestRadarScan.lanesOpen[2]) {
+          sideCmd = BOT_KEY_MAP.right;
+        } else if (!latestRadarScan.lanesOpen[sideCmd.laneDelta === -1 ? 0 : 2]) {
+          sideCmd = sideCmd.laneDelta === -1 ? BOT_KEY_MAP.right : BOT_KEY_MAP.left;
+        }
       }
-      const delay = 420 + Math.floor(Math.random() * 161);
-      botManeuverTimer = setTimeout(() => {
+
+      if (playerLane === 1) {
+        switchLane(sideCmd.laneDelta);
+        postToMain('TRIGGER_UNITY_KEY', {
+          key: sideCmd.key,
+          code: sideCmd.code,
+          keyCode: sideCmd.keyCode
+        });
+      }
+
+      botOpeningJumpTimer = setTimeout(() => {
+        botOpeningJumpTimer = null;
         if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED) {
-          botManeuverTimer = null;
           return;
         }
-
-        botStepCounter += 1;
-        const targetItem = activeTrackItems.find((item) => !item.resolved && item.progress < 0.92);
-        let chosen;
-
-        if (targetItem && targetItem.lane < playerLane) {
-          chosen = BOT_KEY_MAP.left;
-        } else if (targetItem && targetItem.lane > playerLane) {
-          chosen = BOT_KEY_MAP.right;
-        } else if (botStepCounter % 3 === 0) {
-          chosen = BOT_KEY_MAP.down;
-        } else if (botStepCounter % 2 === 0) {
-          chosen = BOT_KEY_MAP.up;
-        } else {
-          chosen = playerLane < 2 ? BOT_KEY_MAP.right : BOT_KEY_MAP.left;
-        }
-
-        if (chosen.laneDelta !== 0) {
-          switchLane(chosen.laneDelta);
-        }
         postToMain('TRIGGER_UNITY_KEY', {
-          key: chosen.key,
-          code: chosen.code,
-          keyCode: chosen.keyCode
+          key: BOT_KEY_MAP.up.key,
+          code: BOT_KEY_MAP.up.code,
+          keyCode: BOT_KEY_MAP.up.keyCode
         });
-
-        if (currentPipelineState === STATES.RUNNING_UNMASKED) {
-          scheduleNextManeuver();
-        }
-      }, delay);
-    };
-
-    scheduleNextManeuver();
+      }, 400);
+    }, 600);
   }
 
   function toggleAutoPlay(forceState) {
@@ -1091,6 +1289,7 @@
 
   function resetBalanceSilently() {
     slotState.balance = DEFAULT_BALANCE;
+    runBaseBalance = DEFAULT_BALANCE;
     displayedBalance = DEFAULT_BALANCE;
     persistState();
     renderWalletAndLiveMetrics();
@@ -1220,11 +1419,13 @@
       mountParent.appendChild(rightStatsShieldEl);
     }
 
-    if (!trackItemsLayerEl && !document.getElementById('ss-track-items-layer')) {
-      trackItemsLayerEl = document.createElement('div');
-      trackItemsLayerEl.id = 'ss-track-items-layer';
-      setDisplaySafe(trackItemsLayerEl, 'none');
-      mountParent.appendChild(trackItemsLayerEl);
+    if (!overlayCanvasEl && !document.getElementById('ss-ingame-2d-overlay')) {
+      overlayCanvasEl = document.createElement('canvas');
+      overlayCanvasEl.id = 'ss-ingame-2d-overlay';
+      overlayCanvasEl.width = Number(window.innerWidth) || 1280;
+      overlayCanvasEl.height = Number(window.innerHeight) || 720;
+      setDisplaySafe(overlayCanvasEl, 'none');
+      mountParent.appendChild(overlayCanvasEl);
     }
 
     if (!popupLayerEl && !document.getElementById('ss-popup-layer')) {
@@ -1473,6 +1674,7 @@
         const nextBal = Number(modalBalanceInputEl.value);
         if (Number.isFinite(nextBal) && nextBal >= 0) {
           slotState.balance = Number(nextBal.toFixed(2));
+          runBaseBalance = slotState.balance;
           displayedBalance = slotState.balance;
         }
         const nextSpd = Number(modalSpeedInputEl.value);
@@ -1507,9 +1709,9 @@
           return;
         }
         for (const el of [
+          overlayCanvasEl,
           topMaskBarEl,
           rightStatsShieldEl,
-          trackItemsLayerEl,
           popupLayerEl,
           curtainEl,
           bottomDeckEl,
@@ -1532,7 +1734,7 @@
   function enterRunningUnmasked() {
     clearStartFallbackTimer();
     clearPrepTimers();
-    clearTrackItems();
+    clearOverlayAndCoins();
     postToMain('STOP_UNITY_START_WAIT');
 
     currentPipelineState = STATES.RUNNING_UNMASKED;
@@ -1546,13 +1748,13 @@
     runBonusMultiplier = 0;
     runLiveCredited = 0;
     currentMultiplier = 1.0;
+    nextCoinLockAtMs = runStartMs + 350;
     nextExitSpawnAtMs = runStartMs + 8000 + Math.floor(Math.random() * 2001);
 
     setMaskState({ masked: false, runActive: true, status: 'RUNNING' });
-    setDisplaySafe(trackItemsLayerEl, 'block');
+    setDisplaySafe(overlayCanvasEl, 'block');
     renderAllUI();
     startMultiplierLoop();
-    scheduleNextTrackSpawn();
 
     if (slotState.autoPlayEnabled) {
       startBotPlayLoop();
@@ -1561,7 +1763,7 @@
 
   /**
    * Strict synchronized bet start:
-   * Enters STARTING_RUN (1.00x, zero growth, zero item spawning) and waits until
+   * Enters STARTING_RUN (1.00x, zero growth, zero coin overlay) and waits until
    * page-hook.js confirms real Unity movement / PokiSDK.gameplayStart().
    */
   function startBetRun() {
@@ -1576,13 +1778,14 @@
 
     activeBet = Math.min(slotState.balance, desiredBet);
     slotState.balance = Number((slotState.balance - activeBet).toFixed(2));
+    runBaseBalance = slotState.balance;
     displayedBalance = slotState.balance;
     persistState();
 
     clearPrepTimers();
     clearStartFallbackTimer();
     clearBotTimers();
-    clearTrackItems();
+    clearOverlayAndCoins();
     stopMultiplierLoop();
 
     setBetArmedAttr(true);
@@ -1614,7 +1817,7 @@
 
     clearStartFallbackTimer();
     clearBotTimers();
-    clearTrackItems();
+    clearOverlayAndCoins();
     stopMultiplierLoop();
 
     const nowMs = Date.now();
@@ -1628,20 +1831,21 @@
       ? Number(explicitPayoutOverride)
       : computeTotalRunWin(nowMs);
 
-    // Avoid double-counting rewards already added live to balance on pickup
-    const remainingToCredit = isExplicitOverride
-      ? totalWin
-      : Math.max(0, Number((totalWin - runLiveCredited).toFixed(2)));
-
     const prevBal = slotState.balance;
-    slotState.balance = Number((slotState.balance + remainingToCredit).toFixed(2));
-    displayedBalance = slotState.balance;
-    if (remainingToCredit > 0) {
-      triggerBalanceFlashAndCountUp(prevBal, slotState.balance);
+    const finalSettledBalance = Number((runBaseBalance + totalWin).toFixed(2));
+    const deltaDisplayed = Number((finalSettledBalance - prevBal).toFixed(2));
+
+    slotState.balance = finalSettledBalance;
+    runBaseBalance = finalSettledBalance;
+    displayedBalance = finalSettledBalance;
+    runLiveCredited = 0;
+
+    if (deltaDisplayed > 0) {
+      triggerBalanceFlashAndCountUp(prevBal, finalSettledBalance);
     }
-    pushHistoryMultiplier(lockedMult);
 
     currentPipelineState = STATES.CASHED_OUT_MASKED;
+    pushHistoryMultiplier(lockedMult);
     setBetArmedAttr(false);
     setMaskState({ masked: true, runActive: false, status: 'WIN' });
 
@@ -1744,40 +1948,31 @@
   }
 
   /**
-   * Handle real Unity coin pickup detected via AudioBufferSourceNode.prototype.start.
+   * Handle real Unity coin pickup detected via AudioBufferSourceNode.prototype.start:
+   * Only collects a locked coin token currently in/near Jake's pickup path.
    */
   function handleRealCoinPickup(nowMs = Date.now()) {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return false;
     }
 
-    const matchingIdx = activeTrackItems.findIndex(
-      (item) => !item.resolved && item.kind === 'multiplier' && item.lane === playerLane && item.progress >= 0.4
+    const matchingIdx = activeCoinTokens.findIndex(
+      (token) =>
+        !token.resolved &&
+        ((token.lane === playerLane && token.yNorm >= 0.45) || token.yNorm >= 0.56)
     );
 
     if (matchingIdx !== -1) {
-      const matched = activeTrackItems[matchingIdx];
-      matched.resolved = true;
-      matched.collected = true;
-      removeElementSafe(matched.el);
-      activeTrackItems.splice(matchingIdx, 1);
-      onMultiplierPickedUp(matched, nowMs);
-      renderWalletAndLiveMetrics();
-      renderBottomDeck();
-      return true;
+      const matched = activeCoinTokens[matchingIdx];
+      return collectCoinToken(matched, nowMs);
     }
 
-    const rolled = rollMultiplierSpec();
-    onMultiplierPickedUp({ value: rolled.value }, nowMs);
-    renderWalletAndLiveMetrics();
-    renderBottomDeck();
-    return true;
+    return false;
   }
 
   /**
-   * 48x48 Radar Auto-Bot Reaction:
-   * Immediately escapes oncoming trains/barriers onto open/gold-coin lanes,
-   * jumps over low barriers, or rolls under high signs.
+   * Real-time 33ms Radar & Auto-Bot Reaction:
+   * Escapes trains/barriers onto open/gold-coin lanes, jumps or rolls, and updates coin overlay.
    */
   function handleRadarForBot(scan, nowMs = Date.now()) {
     latestRadarScan = scan;
@@ -1786,15 +1981,18 @@
       if (pausedStartedAtMs > 0) {
         const pauseDelta = Math.max(0, nowMs - pausedStartedAtMs);
         pausedTotalMs += pauseDelta;
-        for (const item of activeTrackItems) {
-          item.spawnedAtMs += pauseDelta;
+        for (const token of activeCoinTokens) {
+          token.lastMatchedMs += pauseDelta;
         }
         pausedStartedAtMs = 0;
       }
       if (currentPipelineState === STATES.RUNNING_UNMASKED) {
-        setDisplaySafe(trackItemsLayerEl, 'block');
-        scheduleNextTrackSpawn();
+        setDisplaySafe(overlayCanvasEl, 'block');
       }
+    }
+
+    if (currentPipelineState === STATES.RUNNING_UNMASKED && unityWorldMoving && scan) {
+      syncCoinsWithRadar(scan.coinClusters, nowMs);
     }
 
     if (!slotState.autoPlayEnabled || currentPipelineState !== STATES.RUNNING_UNMASKED || !scan || !unityWorldMoving) {
@@ -1853,8 +2051,10 @@
       unityWorldMoving = false;
       pausedStartedAtMs = nowMs;
     }
-    clearTrackSpawner();
-    setDisplaySafe(trackItemsLayerEl, 'none');
+    setDisplaySafe(overlayCanvasEl, 'none');
+    if (overlayCtx && overlayCanvasEl && typeof overlayCtx.clearRect === 'function') {
+      overlayCtx.clearRect(0, 0, overlayCanvasEl.width || 1280, overlayCanvasEl.height || 720);
+    }
   }
 
   window.addEventListener('message', (event) => {
@@ -1922,10 +2122,16 @@
     if (type === 'RUN_CRASHED') {
       backgroundSceneRunning = false;
       clearStartFallbackTimer();
-      clearTrackItems();
+      clearOverlayAndCoins();
       stopMultiplierLoop();
-      setBetArmedAttr(false);
       slotState.lastCrashTs = ts || Date.now();
+
+      if (currentPipelineState === STATES.STARTING_RUN) {
+        postToMain('WAITING_FOR_UNITY_START');
+        return;
+      }
+
+      setBetArmedAttr(false);
 
       if (currentPipelineState === STATES.CASHED_OUT_MASKED || currentPipelineState === STATES.IDLE_MASKED) {
         setMaskState({ masked: true, runActive: false, status: STATUS_BY_STATE[currentPipelineState] });
@@ -1948,9 +2154,18 @@
           : currentMultiplier;
 
       currentMultiplier = crashedMult;
-      pushHistoryMultiplier(crashedMult);
+
+      // Burn any unsettled live pickup credits on crash so balance reflects honest bet loss
+      slotState.balance = Number(runBaseBalance.toFixed(2));
+      displayedBalance = slotState.balance;
+      runLiveCredited = 0;
+      if (balanceCountUpHandle !== null) {
+        clearTimeout(balanceCountUpHandle);
+        balanceCountUpHandle = null;
+      }
 
       currentPipelineState = STATES.CRASHED_MASKED;
+      pushHistoryMultiplier(crashedMult);
       setMaskState({ masked: true, runActive: false, status: 'CRASHED' });
       renderCurtain({
         mode: 'crash',
@@ -1988,19 +2203,23 @@
   globalThis.__subwaySlotController = {
     STATES,
     RISK_CONFIG,
-    TRACK_TRAVEL_MS,
-    LANE_GEOMETRY,
     formatMoney,
+    formatShortMultiplier,
     getState: () => currentPipelineState,
     getStatus: () => STATUS_BY_STATE[currentPipelineState] || 'IDLE',
     getPlayerLane: () => playerLane,
     getSlotState: () => ({ ...slotState, history: [...slotState.history] }),
     getCurrentMultiplier: () => currentMultiplier,
     getTotalRunWin: () => computeTotalRunWin(Date.now()),
-    getActiveTrackItems: () => [...activeTrackItems],
+    getRunBaseBalance: () => runBaseBalance,
+    getActiveTrackItems: () => [...activeCoinTokens],
+    getActiveCoinTokens: () => [...activeCoinTokens],
     getLatestRadarScan: () => latestRadarScan,
     isMotionPaused: () => !unityWorldMoving,
-    spawnTrackItem,
+    lockCoinToken,
+    syncCoinsWithRadar,
+    collectCoinToken,
+    renderOverlayCanvas,
     onMultiplierPickedUp,
     triggerInGameCashout,
     startBetRun,

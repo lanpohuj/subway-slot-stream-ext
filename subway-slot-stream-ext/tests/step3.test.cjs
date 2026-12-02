@@ -105,6 +105,7 @@ class MockEventTarget {
 
 function createDomMock() {
   const elementsById = new Map();
+  const canvasDrawOps = [];
 
   function createElement(tagName) {
     const children = [];
@@ -153,7 +154,32 @@ function createDomMock() {
       },
       getContext(type) {
         if (type === '2d') {
-          return { drawImage() {} };
+          const ops = canvasDrawOps;
+          return {
+            clearRect() {},
+            save() {},
+            restore() {},
+            beginPath() {},
+            arc(x, y, r) {
+              ops.push({ op: 'arc', x, y, r, fillStyle: this.fillStyle });
+            },
+            ellipse() {},
+            fill() {},
+            stroke() {},
+            strokeText(text, x, y) {
+              ops.push({ op: 'strokeText', text, x, y, strokeStyle: this.strokeStyle, lineWidth: this.lineWidth });
+            },
+            fillText(text, x, y) {
+              ops.push({ op: 'fillText', text, x, y, fillStyle: this.fillStyle });
+            },
+            translate() {},
+            rotate() {},
+            setLineDash() {},
+            createLinearGradient() {
+              return { addColorStop() {} };
+            },
+            drawImage() {}
+          };
         }
         return null;
       },
@@ -220,7 +246,7 @@ function createDomMock() {
     }
   });
 
-  return { document, documentElement, body, canvas, classList };
+  return { document, documentElement, body, canvas, classList, canvasDrawOps };
 }
 
 function bootEnvironment(sharedStorage = {}) {
@@ -421,14 +447,13 @@ function runTests() {
   }
   console.log('✓ Zero prohibited terms and zero pixel hearts/bombs verified');
 
-  // 1b. Authentic 3D capsule multiplier badges, PLAY-style pickup, oval tie shadow & zero freeze backdrop
+  // 1b. Zero -webkit-text-stroke, zero background-clip, zero old HTML pills; verify #ss-ingame-2d-overlay & clean yellow/green popups
   const cssContent = fs.readFileSync(path.join(EXT_DIR, 'slot-styles.css'), 'utf8');
-  assert.equal(/ss-3d-freeze-backdrop/.test(cssContent), false, 'CSS must not contain #ss-3d-freeze-backdrop');
+  assert.equal(/ss-3d-freeze-backdrop|-webkit-text-stroke|background-clip:\s*text|ss-track-items-layer/.test(cssContent), false, 'Must remove text-stroke/background-clip/HTML track layer');
   assert.match(cssContent, /family=Lilita\+One&family=Titan\+One/);
-  assert.match(cssContent, /\.ss-multiplier-badge\s*\{[^}]*display:\s*inline-flex;[^}]*min-width:\s*78px;[^}]*height:\s*44px;[^}]*border-radius:\s*999px;/s);
-  assert.match(cssContent, /\.ss-track-token-label\s*\{[^}]*line-height:\s*1;[^}]*Titan One[^}]*font-size:\s*20px;/s);
-  assert.match(cssContent, /\.ss-pickup-play-btn\s*\{[^}]*border-radius:\s*14px;[^}]*Titan One/s);
-  assert.match(cssContent, /\.ss-track-shadow\s*\{[^}]*radial-gradient/s);
+  assert.match(cssContent, /#ss-ingame-2d-overlay\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*pointer-events:\s*none;[^}]*z-index:\s*99985;/s);
+  assert.match(cssContent, /\.ss-money-popup\s*\{[^}]*color:\s*#fde047\s*!important;[^}]*text-shadow:[^}]*-2px\s+-2px\s+0\s+#091e3a/s);
+  assert.match(cssContent, /\.ss-money-popup\.is-high\s*\{[^}]*color:\s*#4ade80\s*!important;/s);
 
   // 2. Default 1 200.00 € balance, persistence across reload, Alt+R & Alt+B
   const sharedStorage = {};
@@ -453,9 +478,9 @@ function runTests() {
   assert.equal(modal.getAttribute('data-open'), 'true');
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'Escape', code: 'Escape', isTrusted: true, preventDefault() {} });
   assert.equal(modal.getAttribute('data-open'), 'false');
-  console.log('✓ Balance persistence, Alt+R, and Alt+B verified');
+  console.log('✓ Balance persistence, Alt+R, Alt+B & crisp text-shadow popups verified');
 
-  // 3. Arrow keys only switch playerLane (0, 1, 2)
+  // 3. Arrow keys switch playerLane (0, 1, 2)
   env.windowObj.dispatchEvent({ type: 'keydown', key: ' ', code: 'Space', isTrusted: true, preventDefault() {} });
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
@@ -464,78 +489,126 @@ function runTests() {
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
   assert.equal(ctrl.getPlayerLane(), 2);
 
-  // 4. WebAudio real coin pickup -> instant balance + multiplier increment
-  const balBeforeCoin = ctrl.getSlotState().balance;
-  new env.MockAudioBufferSourceNode(0.24).start();
-  assert.ok(ctrl.getSlotState().balance > balBeforeCoin);
-  assert.equal(env.dom.document.getElementById('ss-wallet-card').className, 'ss-balance-flash');
+  // 4. Real-time Unity 96x54 gold coin cluster tracking on #ss-ingame-2d-overlay (1.8-2.5s cooldown, zero HTML divs!)
+  assert.equal(env.dom.document.getElementById('ss-track-items-layer'), null);
+  assert.ok(env.dom.document.getElementById('ss-ingame-2d-overlay'));
 
-  // 5. 3D pill capsule badge (no broken SVG star), fixed lane (top 38% scale 0.45 -> top 74% scale 1.05) & instant pickup credit
-  assert.equal(env.dom.document.getElementById('ss-3d-freeze-backdrop'), null);
-  const buf = new Uint8Array(64 * 64 * 4);
-  for (let y = 0; y < 64; y++) {
-    for (let x = 0; x < 64; x++) {
-      const idx = (y * 64 + x) * 4;
-      buf[idx] = 155;
-      buf[idx + 1] = 120;
-      buf[idx + 2] = 85;
-      buf[idx + 3] = 255;
-      if (y >= 25 && y <= 29 && x >= 38 && x <= 42) {
-        buf[idx] = 245;
-        buf[idx + 1] = 200;
-        buf[idx + 2] = 20;
+  let frameParity = 0;
+  function makeCoinFrame96x54(clusters = []) {
+    frameParity = 1 - frameParity;
+    const b = new Uint8Array(96 * 54 * 4);
+    for (let y = 0; y < 54; y++) {
+      for (let x = 0; x < 96; x++) {
+        const idx = (y * 96 + x) * 4;
+        const tieWave = y >= 28 && y <= 46 && (y + frameParity * 2) % 4 < 2;
+        b[idx] = tieWave ? 185 : 150;
+        b[idx + 1] = tieWave ? 135 : 115;
+        b[idx + 2] = 85;
+        b[idx + 3] = 255;
       }
     }
+    for (const [x0, y0, x1, y1] of clusters) {
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const idx = (y * 96 + x) * 4;
+          b[idx] = 245;
+          b[idx + 1] = 200;
+          b[idx + 2] = 20;
+        }
+      }
+    }
+    return b;
   }
-  env.windowObj.__subwaySlotCheckMotionAndModals(buf);
 
-  const balBeforeToken = ctrl.getSlotState().balance;
-  const starItem = ctrl.spawnTrackItem({ kind: 'multiplier', lane: 2, value: 2.0 });
-  assert.equal(starItem.lane, 2, 'Item lane must be locked at spawn');
-  assert.equal(starItem.scale, 0.45);
-  assert.equal(starItem.topPercent, 38);
+  // Advance >350ms after run start so coin-lock window opens cleanly; lock coin in lane 0 far (y=18..20 -> yNorm ~ 0.35)
+  env.timers.advanceBy(400);
+  env.dom.canvasDrawOps.length = 0;
+  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[35, 18, 37, 20]]), env.timers.getNow(), 96, 54);
+  const tokensAfterFirst = ctrl.getActiveCoinTokens();
+  assert.equal(tokensAfterFirst.length, 1, 'Must lock onto 1 real Unity coin cluster');
+  assert.equal(tokensAfterFirst[0].lane, 0);
+  const lockedClusterX = tokensAfterFirst[0].xNorm;
+  const lockedDiameterFar = tokensAfterFirst[0].diameterPx;
+  assert.ok(lockedDiameterFar >= 22 && lockedDiameterFar <= 52);
 
-  // Verify 3D pill capsule badge (.ss-multiplier-badge > .ss-track-token-label), NO SVG star
-  const badgeWrap = starItem.el.children[0];
-  assert.equal(badgeWrap.className, 'ss-multiplier-badge');
-  assert.equal(badgeWrap.children[0].className, 'ss-track-token-label');
-  assert.equal(badgeWrap.children[0].textContent, 'x2.00');
-  assert.equal(badgeWrap.children.some((c) => c.tagName === 'SVG'), false, 'Broken SVG star must be removed');
+  // Canvas 2D overlay draws strokeText BEFORE fillText so letters are bright & crisp inside
+  const strokeOpIdx = env.dom.canvasDrawOps.findIndex((o) => o.op === 'strokeText');
+  const fillOpIdx = env.dom.canvasDrawOps.findIndex((o) => o.op === 'fillText');
+  assert.ok(strokeOpIdx !== -1 && fillOpIdx > strokeOpIdx, 'Canvas 2D must draw strokeText before fillText');
 
-  // Monotonic fixed-lane travel without horizontal lane jumping
-  const startLeft = starItem.leftPercent;
+  // Move same coin smoothly closer along lane 0 (y=26..29 -> y=36..40) while Jake stays on lane 2 -> scales bigger & misses without free payout!
+  env.timers.advanceBy(80);
+  const balBeforeMiss = ctrl.getSlotState().balance;
+  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[33, 26, 36, 29]]), env.timers.getNow(), 96, 54);
+  assert.ok(tokensAfterFirst[0].diameterPx > lockedDiameterFar, 'Locked token scales dynamically as coin approaches');
+
+  env.timers.advanceBy(80);
+  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[31, 36, 34, 40]]), env.timers.getNow(), 96, 54);
+  assert.ok(tokensAfterFirst[0].diameterPx > 35, 'Locked token continues scaling up close to camera');
+
+  // Coin exits past bottom (y=46..48 -> yNorm > 0.85) on wrong lane -> missed, 0 payout!
   env.timers.advanceBy(150);
-  ctrl.tickMultiplier();
-  assert.ok(starItem.leftPercent >= startLeft && starItem.leftPercent <= 69.0);
-  assert.ok(starItem.scale > 0.45 && starItem.scale <= 1.05);
-  assert.equal(starItem.lane, 2, 'Item lane must NEVER change mid-flight');
+  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[30, 46, 33, 48]]), env.timers.getNow(), 96, 54);
+  assert.equal(ctrl.getActiveCoinTokens().length, 0, 'Missed coin exits screen cleanly');
+  assert.equal(ctrl.getSlotState().balance, balBeforeMiss, 'Missing a coin must NEVER credit balance');
 
+  // Cooldown 1.8 - 2.5s prevents coin spamming when no 2500ms elapsed
+  env.timers.advanceBy(300);
+  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[60, 20, 62, 22]]), env.timers.getNow(), 96, 54);
+  assert.equal(ctrl.getActiveCoinTokens().length, 0, '1.8-2.5s lock interval must prevent coin spamming');
+
+  // 5. Realistic slot math (+0.20x & +0.31 € on 1.56 € bet for 1.2X) & WebAudio coin contact + popup format "1.2X! +..."
+  env.timers.advanceBy(2600);
+  const coinToken = ctrl.lockCoinToken({ xNorm: 0.65, yNorm: 0.45, lane: 2, diameterPx: 30 }, { kind: 'multiplier', value: 1.2 }, env.timers.getNow());
+  assert.ok(coinToken);
+  const balBeforeCollect = ctrl.getSlotState().balance;
+  const multBeforeCollect = ctrl.getCurrentMultiplier();
+
+  // Move locked cluster into Jake's active lane (lane 2, y=35..38 -> yNorm ~ 0.68) -> real coin pickup!
   const popupLayer = env.dom.document.getElementById('ss-popup-layer');
-  for (let i = 0; i < 25; i++) {
-    env.timers.advanceBy(50);
-  }
-  assert.equal(starItem.collected, true);
-  assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
-  assert.equal(ctrl.getSlotState().balance, Number((balBeforeToken + 100).toFixed(2)));
+  popupLayer.children.length = 0;
+  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[61, 35, 64, 38]]), env.timers.getNow(), 96, 54);
+
+  // With bet=50 and X=1.2, bonusDelta = +0.20x, reward = 50 * 0.20 = +10.00 €
+  assert.equal(ctrl.getSlotState().balance, Number((balBeforeCollect + 10).toFixed(2)));
+  assert.ok(Math.abs((ctrl.getCurrentMultiplier() - multBeforeCollect) - 0.20) <= 0.03);
+  assert.equal(env.dom.document.getElementById('ss-wallet-card').className, 'ss-balance-flash');
   assert.ok(
-    popupLayer.children.some((p) => p.textContent && p.textContent.includes('+100.00 € (x2.00)')),
-    'Pickup must show +100.00 € (x2.00) popup over Jake'
+    popupLayer.children.some((p) => p.textContent && p.textContent.includes('1.2X! +10.00 €')),
+    'Pickup popup must show bright 1.2X! +10.00 €'
   );
 
-  // 6. Cashout 3D button pickup & clean WIN curtain without #ss-3d-freeze-backdrop
-  const chestItem = ctrl.spawnTrackItem({ kind: 'cashout', lane: 2 });
-  assert.equal(chestItem.labelEl.className, 'ss-pickup-play-btn');
-  assert.equal(chestItem.labelEl.textContent, '💰 ЗАБРАТЬ');
-  for (let i = 0; i < 26 && ctrl.getState() === 'RUNNING_UNMASKED'; i++) {
-    env.timers.advanceBy(50);
-  }
-  assert.equal(chestItem.collected, true);
+  // 6. Crash MUST burn unsettled round winnings honestly; Cashout/CASH booster settles permanently!
+  // Currently balance has unsettled +10.00 € (runBaseBalance = 1150, live = 1160)
+  assert.equal(ctrl.getRunBaseBalance(), 1150);
+  env.windowObj.PokiSDK.gameplayStop();
+  assert.equal(ctrl.getState(), 'CRASHED_MASKED');
+  assert.equal(ctrl.getSlotState().balance, 1150, 'Train crash MUST burn unsettled run winnings back to runBaseBalance (1150)');
+  assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 150.00 €');
+
+  // Test bet = 1.56 € exact math (+0.20x & +0.31 € on 1.2X pickup), then cashout booster settles permanently!
+  const balBeforeSmallBet = ctrl.getSlotState().balance; // 1150
+  env.dom.document.getElementById('ss-bet-input').value = '1.56';
+  env.dom.document.getElementById('ss-bet-input').dispatchEvent({ type: 'change' });
+  assert.equal(ctrl.startBetRun(), true);
+  env.windowObj.PokiSDK.gameplayStart();
+  assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
+
+  const smallToken = ctrl.lockCoinToken({ xNorm: 0.50, yNorm: 0.45, lane: 1, diameterPx: 32 }, { kind: 'multiplier', value: 1.2 }, env.timers.getNow());
+  smallToken.yNorm = 0.62;
+  new env.MockAudioBufferSourceNode(0.24).start(); // WebAudio coin sound triggers collection!
+  assert.equal(smallToken.collected, true);
+  assert.equal(ctrl.getSlotState().balance, Number((balBeforeSmallBet - 1.56 + 0.31).toFixed(2)), '1.56 * 0.20 = +0.31 € exact live increment');
+
+  // Lock in-game CASH booster on Jake's lane & collect it -> permanently settles WIN!
+  const cashToken = ctrl.lockCoinToken({ xNorm: 0.50, yNorm: 0.68, lane: 1, diameterPx: 44 }, { kind: 'cashout' }, env.timers.getNow());
+  ctrl.collectCoinToken(cashToken, env.timers.getNow());
   assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED');
   assert.equal(ctrl.getStatus(), 'WIN');
-  assert.equal(env.dom.document.getElementById('ss-3d-freeze-backdrop'), null);
+  assert.equal(ctrl.getSlotState().balance, Number((balBeforeSmallBet - 1.56 + 1.87).toFixed(2)));
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
-  console.log('✓ 3D capsule multiplier badges, PLAY pickup button, fixed-lane travel & live balance verified');
+  console.log('✓ 96x54 real-coin locking, Canvas 2D sprites, realistic slot math (1.2X -> +0.20x/+0.31 €) & crash burn verified');
   console.log('ALL STEP 3 TESTS PASSED (100%)');
 }
 

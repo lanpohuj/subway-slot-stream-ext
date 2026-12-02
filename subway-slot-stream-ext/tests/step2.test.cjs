@@ -149,7 +149,25 @@ function createDomMock() {
       },
       getContext(type) {
         if (type === '2d') {
-          return { drawImage() {} };
+          return {
+            clearRect() {},
+            save() {},
+            restore() {},
+            beginPath() {},
+            arc() {},
+            ellipse() {},
+            fill() {},
+            stroke() {},
+            fillText() {},
+            strokeText() {},
+            translate() {},
+            rotate() {},
+            setLineDash() {},
+            createLinearGradient() {
+              return { addColorStop() {} };
+            },
+            drawImage() {}
+          };
         }
         return null;
       },
@@ -348,14 +366,15 @@ function createCombinedSandbox() {
 function runTests() {
   console.log('Running Step 2 tests...');
 
-  // 1. Verify CSS: zero #ss-3d-freeze-backdrop, clean running canvas, backdrop-filter strictly when ended/idle
+  // 1. Verify CSS: zero #ss-3d-freeze-backdrop, clean running canvas, #ss-ingame-2d-overlay, backdrop-filter strictly when ended/idle
   const css = fs.readFileSync(CSS_PATH, 'utf8');
-  assert.equal(/ss-3d-freeze-backdrop|ss-freeze-active/.test(css), false, 'CSS must not contain #ss-3d-freeze-backdrop');
+  assert.equal(/ss-3d-freeze-backdrop|ss-freeze-active|ss-track-items-layer/.test(css), false, 'CSS must not contain freeze backdrop or HTML track divs');
+  assert.match(css, /#ss-ingame-2d-overlay\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*pointer-events:\s*none;[^}]*z-index:\s*99985;/s);
   assert.match(css, /html\.ss-run-active\s+canvas\s*\{[^}]*pointer-events:\s*auto\s*!important;/s);
   assert.match(css, /#ss-casino-curtain\s*\{[^}]*background:\s*rgba\(9,\s*13,\s*22,\s*0\.78\);[^}]*backdrop-filter:\s*blur\(12px\);[^}]*pointer-events:\s*none;/s);
   assert.match(css, /html\.ss-run-active\s+#ss-casino-curtain[^\{]*\{[^}]*display:\s*none\s*!important;[^}]*opacity:\s*0\s*!important;[^}]*backdrop-filter:\s*none\s*!important;/s);
   assert.match(css, /#ss-right-stats-shield\s*\{[^}]*width:\s*220px;[^}]*height:\s*175px;/s);
-  console.log('✓ slot-styles.css live canvas, 0ms RUNNING curtain disable & blur(12px) end-card verified');
+  console.log('✓ slot-styles.css live canvas, #ss-ingame-2d-overlay, 0ms RUNNING disable & blur(12px) verified');
 
   // 2. Boot page-hook.js + content-slot.js
   const env = createCombinedSandbox();
@@ -364,8 +383,10 @@ function runTests() {
   vm.runInContext(fs.readFileSync(CONTENT_SLOT_PATH, 'utf8'), env.sandbox);
 
   const controller = env.sandbox.__subwaySlotController;
-  const trackLayer = env.dom.document.getElementById('ss-track-items-layer');
+  const overlayCanvas = env.dom.document.getElementById('ss-ingame-2d-overlay');
   const curtainEl = env.dom.document.getElementById('ss-casino-curtain');
+  assert.ok(overlayCanvas, '#ss-ingame-2d-overlay canvas must exist');
+  assert.equal(env.dom.document.getElementById('ss-track-items-layer'), null, 'Old HTML track layer must be removed');
   assert.equal(env.dom.document.getElementById('ss-3d-freeze-backdrop'), null);
 
   env.windowObj.PokiSDK = {
@@ -380,7 +401,7 @@ function runTests() {
   assert.equal(controller.getStatus(), 'IDLE');
   assert.equal(curtainEl.style.display, 'flex');
 
-  // Clicking bet enters STARTING_RUN (1.00x, 0 items) and waits strictly for Unity start!
+  // Clicking bet enters STARTING_RUN (1.00x, 0 tokens) and waits strictly for Unity start!
   env.dom.canvas.dispatched.length = 0;
   env.dom.document.getElementById('ss-bet-start-btn').click();
   assert.equal(controller.getState(), 'STARTING_RUN');
@@ -397,20 +418,21 @@ function runTests() {
     'Must retry PLAY (0.58, 0.84) + Space every 550ms until Unity actually starts'
   );
 
-  // PokiSDK.gameplayStart() fires -> immediately enters RUNNING_UNMASKED & hides curtain
+  // PokiSDK.gameplayStart() fires -> immediately enters RUNNING_UNMASKED & shows 2D coin overlay
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(controller.getState(), 'RUNNING_UNMASKED');
   assert.equal(controller.getStatus(), 'RUNNING');
   assert.equal(curtainEl.style.display, 'none', 'Curtain must be display:none immediately on RUNNING');
   assert.equal(controller.isMotionPaused(), false);
-  assert.equal(trackLayer.style.display, 'block');
+  assert.equal(overlayCanvas.style.display, 'block');
   assert.equal(env.windowObj.__ssBlockUnitySpace, true);
 
-  env.timers.advanceBy(1000);
+  // Realistic +0.02x/sec time rate -> after 2000ms without pickups, multiplier is ~1.04x (NOT 50x!)
+  env.timers.advanceBy(2000);
   const multBeforePause = controller.getCurrentMultiplier();
-  assert.ok(multBeforePause > 1.0);
+  assert.ok(multBeforePause >= 1.03 && multBeforePause <= 1.06, `Expected realistic ~1.04x after 2s, got ${multBeforePause}`);
 
-  // Simulate >300ms frozen canvas -> track layer hides, spawner stops & multiplier freezes!
+  // Simulate >300ms frozen canvas -> overlay hides & multiplier freezes!
   const frozenBuf = new Uint8Array(64 * 64 * 4);
   for (let i = 0; i < frozenBuf.length; i += 4) {
     frozenBuf[i] = 155;
@@ -424,15 +446,13 @@ function runTests() {
   env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
   env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
 
-  assert.equal(controller.isMotionPaused(), true, 'Multiplier & items must pause when canvas freezes >300ms');
-  assert.equal(trackLayer.style.display, 'none', 'Items must be hidden immediately when Unity pauses');
+  assert.equal(controller.isMotionPaused(), true, 'Multiplier & coin overlay must pause when canvas freezes >300ms');
+  assert.equal(overlayCanvas.style.display, 'none', '2D overlay must hide immediately when Unity pauses');
 
-  const itemsCountWhenPaused = controller.getActiveTrackItems().length;
   env.timers.advanceBy(2500);
   assert.equal(controller.getCurrentMultiplier(), multBeforePause, 'Multiplier must NOT grow while Unity is paused');
-  assert.equal(controller.getActiveTrackItems().length, itemsCountWhenPaused, 'Must NOT spawn items while paused');
 
-  // Resume motion (different pixels) -> items & multiplier resume!
+  // Resume motion -> overlay & multiplier resume!
   const movingBuf = new Uint8Array(64 * 64 * 4);
   for (let y = 0; y < 64; y++) {
     for (let x = 0; x < 64; x++) {
@@ -445,13 +465,34 @@ function runTests() {
   }
   env.windowObj.__subwaySlotCheckMotionAndModals(movingBuf);
   assert.equal(controller.isMotionPaused(), false);
-  assert.equal(trackLayer.style.display, 'block');
-  console.log('✓ Motion-locked pause/resume (>300ms freeze -> 0 growth/0 spawn) verified');
+  assert.equal(overlayCanvas.style.display, 'block');
+  console.log('✓ Motion-locked pause/resume (+0.02x/s rate, >300ms freeze -> 0 growth) verified');
 
-  // 3. Verify 64x64 Radar Auto-Bot & 1.2s auto-restart waiting for >3% canvas motion confirmation
+  // 3. Verify Auto-Bot Survival Opening (600ms leave center lane + 400ms ArrowUp jump) + 64x64/96x54 Radar
   const autoPlayBtn = env.dom.document.getElementById('ss-auto-play-btn');
   autoPlayBtn.click();
   assert.equal(controller.getPlayerLane(), 1);
+
+  // Opening timer at +600ms leaves dangerous center lane -> ArrowLeft/Right, then +400ms -> ArrowUp jump!
+  env.postedMessages.length = 0;
+  env.timers.advanceBy(600);
+  assert.notEqual(controller.getPlayerLane(), 1, 'Bot MUST switch off center lane 600ms after run start');
+  assert.ok(
+    env.postedMessages.some((m) => m.data.action === 'TRIGGER_UNITY_KEY' && (m.data.code === 'ArrowLeft' || m.data.code === 'ArrowRight')),
+    '600ms opening timer must dispatch ArrowLeft or ArrowRight'
+  );
+
+  env.postedMessages.length = 0;
+  env.timers.advanceBy(400);
+  assert.ok(
+    env.postedMessages.some((m) => m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowUp'),
+    '400ms after lane switch (1000ms total), bot MUST dispatch ArrowUp jump'
+  );
+
+  // Bring bot back to center, place train obstacle in center & gold coins on right lane (y=25..29, x=38..42)
+  const curLane = controller.getPlayerLane();
+  if (curLane === 0) env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
+  if (curLane === 2) env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', code: 'ArrowLeft', isTrusted: true, preventDefault() {} });
 
   for (let y = 32; y <= 42; y++) {
     for (let x = 29; x <= 34; x++) {
@@ -478,7 +519,7 @@ function runTests() {
     env.postedMessages.some((m) => m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowRight')
   );
 
-  // Crash -> CRASHED curtain -> 1.2s auto-restart enters STARTING_RUN -> stays STARTING until >3% canvas motion!
+  // Crash -> CRASHED curtain -> 1.2s auto-restart enters STARTING_RUN -> >3% motion reveal -> 600ms bot opening repeats!
   env.windowObj.PokiSDK.gameplayStop();
   assert.equal(controller.getState(), 'CRASHED_MASKED');
   assert.equal(controller.getStatus(), 'CRASHED');
@@ -489,7 +530,6 @@ function runTests() {
   assert.equal(controller.getState(), 'STARTING_RUN');
   assert.ok(env.dom.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.58 && e.clientY === 600 * 0.84));
 
-  // Verify canvas motion detector promotes STARTING -> RUNNING even without PokiSDK.gameplayStart()
   const frameA = new Uint8Array(64 * 64 * 4);
   const frameB = new Uint8Array(64 * 64 * 4);
   for (let i = 0; i < frameA.length; i += 4) {
@@ -514,9 +554,16 @@ function runTests() {
   assert.equal(controller.getState(), 'RUNNING_UNMASKED');
   assert.equal(curtainEl.style.display, 'none');
 
+  // Verify 2nd run ALSO triggers 600ms side-dodge + 400ms jump cleanly after restart!
+  env.postedMessages.length = 0;
+  env.timers.advanceBy(600);
+  assert.notEqual(controller.getPlayerLane(), 1, 'Restarted run must also evade center lane at 600ms');
+  env.timers.advanceBy(400);
+  assert.ok(env.postedMessages.some((m) => m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowUp'));
+
   autoPlayBtn.click();
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
-  console.log('✓ 64x64 Radar Auto-Bot, synchronized 550ms restart & >3% motion reveal verified');
+  console.log('✓ Opening survival bot (600ms dodge + 400ms jump across restarts) & >3% motion reveal verified');
   console.log('ALL STEP 2 TESTS PASSED (100%)');
 }
 
