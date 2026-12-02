@@ -414,7 +414,7 @@ async function runTests() {
   env.windowObj.dispatchEvent(new env.sandbox.KeyboardEvent('keydown', { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 }));
   assert.equal(emscriptenReceivedArrowCount, 1, 'Arrows must pass to Emscripten normally');
 
-  // Start Run trigger: focus canvas + unlock Space + keydown + PLAY (0.58, 0.84) + 50ms keyup + re-lock
+  // Start Run trigger: focus canvas + unlock Space + keydown + PLAY (0.58, 0.84) + 20ms keyup + re-lock
   env.canvas.dispatched.length = 0;
   env.canvas.focused = false;
   env.windowObj.__subwaySlotTriggerUnityStartRun();
@@ -424,10 +424,10 @@ async function runTests() {
     env.canvas.dispatched.some((e) => e.type === 'click' && e.clientX === 1000 * 0.58 && e.clientY === 600 * 0.84),
     'StartRun trigger must also click green PLAY button at (0.58, 0.84)'
   );
-  env.timers.advanceBy(55);
-  assert.equal(emscriptenReceivedSpaceKeyupCount, 1, 'Space keyup must reach Unity 50ms after keydown');
+  env.timers.advanceBy(25);
+  assert.equal(emscriptenReceivedSpaceKeyupCount, 1, 'Space keyup must reach Unity 20ms after keydown');
   assert.equal(env.windowObj.__ssBlockUnitySpace, true, '__ssBlockUnitySpace must re-lock after keyup');
-  console.log('✓ Emscripten Space blocker, unityCanvas.focus(), 50ms keyup & PLAY (0.58, 0.84) verified');
+  console.log('✓ Emscripten Space blocker, unityCanvas.focus(), 20ms keyup & PLAY (0.58, 0.84) verified');
 
   // 3. Verify single click allowed, dblclick & <400ms rapid repeat click blocked during active run
   env.windowObj.PokiSDK = {
@@ -586,8 +586,34 @@ async function runTests() {
     true,
     'Running AudioContext must emit coin pickup cleanly'
   );
+
+  // 8. Verify strict 0ms SaveMe/Score white box crash + curtain lock EVEN if gameplayStart fires until center clear!
+  env.postedMessages.length = 0;
+  const saveMeWhiteBuf = new Uint8Array(64 * 64 * 4);
+  fillRect64(saveMeWhiteBuf, 0, 0, 63, 63, 155, 120, 85);
+  fillRect64(saveMeWhiteBuf, 23, 17, 40, 44, 215, 222, 226); // light-gray Save me! / Score sheet inside 38..62% x 28..68%
+  const saveMeScan = env.windowObj.__subwaySlotCheckCanvasMotion(saveMeWhiteBuf, env.timers.getNow(), 64, 64);
+  assert.equal(saveMeScan.centerHasWhiteModal, true, 'Must detect light-gray SaveMe/Score sheet (R>195, G>200, B>200, |R-B|<25)');
+  assert.equal(env.windowObj.__subwaySlotIsRunning(), false, 'Center SaveMe sheet during run MUST crash immediately at 0ms');
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'RUN_CRASHED' && m.data.reason === 'center_white_modal'));
+
+  // Even if PokiSDK.gameplayStart() fires while white modal is still visible, MUST refuse reveal until center clears!
+  env.postedMessages.length = 0;
+  env.windowObj.PokiSDK.gameplayStart();
+  assert.equal(env.windowObj.__subwaySlotIsRunning(), false, 'Must NEVER reveal canvas while SaveMe/Score sheet lingers');
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'UNITY_CENTER_WHITE_MODAL'));
+
+  // Once white modal clears cleanly -> UNITY_CENTER_CLEAR + pending reveal fires RUN_STARTED!
+  env.postedMessages.length = 0;
+  const cleanRoadBuf = new Uint8Array(64 * 64 * 4);
+  fillRect64(cleanRoadBuf, 0, 0, 63, 63, 155, 120, 85);
+  const clearScan = env.windowObj.__subwaySlotCheckCanvasMotion(cleanRoadBuf, env.timers.getNow() + 60, 64, 64);
+  assert.equal(clearScan.centerHasWhiteModal, false);
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'UNITY_CENTER_CLEAR'));
+  assert.ok(env.postedMessages.some((m) => m.data.type === 'RUN_STARTED'));
+
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
-  console.log('✓ WebGL preserveDrawingBuffer:true & AudioContext autoplay guard verified');
+  console.log('✓ WebGL preserveDrawingBuffer:true, AudioContext guard & strict SaveMe/Score curtain lock verified');
   console.log('ALL STEP 1 TESTS PASSED (100%)');
 }
 

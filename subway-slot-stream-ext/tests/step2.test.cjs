@@ -373,10 +373,10 @@ function runTests() {
   assert.equal(/ss-3d-freeze-backdrop|ss-freeze-active|ss-track-items-layer/.test(css), false, 'CSS must not contain freeze backdrop or HTML track divs');
   assert.match(css, /#ss-ingame-2d-overlay\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*pointer-events:\s*none;[^}]*z-index:\s*99985;/s);
   assert.match(css, /html\.ss-run-active\s+canvas\s*\{[^}]*pointer-events:\s*auto\s*!important;/s);
-  assert.match(css, /#ss-casino-curtain\s*\{[^}]*background:\s*rgba\(9,\s*13,\s*22,\s*0\.78\);[^}]*backdrop-filter:\s*blur\(12px\);[^}]*pointer-events:\s*none;/s);
-  assert.match(css, /html\.ss-run-active\s+#ss-casino-curtain[^\{]*\{[^}]*display:\s*none\s*!important;[^}]*opacity:\s*0\s*!important;[^}]*backdrop-filter:\s*none\s*!important;/s);
+  assert.match(css, /#ss-casino-curtain\s*\{[^}]*background:\s*radial-gradient\(circle,\s*rgba\(15,\s*23,\s*42,\s*0\.96\)[^}]*rgba\(9,\s*13,\s*22,\s*0\.98\)[^}]*\)\s*!important;[^}]*backdrop-filter:\s*blur\(22px\)\s*!important;[^}]*pointer-events:\s*none;/s);
+  assert.match(css, /html\.ss-run-active:not\(\.ss-mask-menus\)\s+#ss-casino-curtain[^\{]*\{[^}]*display:\s*none\s*!important;[^}]*opacity:\s*0\s*!important;[^}]*backdrop-filter:\s*none\s*!important;/s);
   assert.match(css, /#ss-right-stats-shield\s*\{[^}]*width:\s*220px;[^}]*height:\s*175px;/s);
-  console.log('✓ slot-styles.css live canvas, #ss-ingame-2d-overlay, 0ms RUNNING disable & blur(12px) verified');
+  console.log('✓ slot-styles.css live canvas, #ss-ingame-2d-overlay, 0ms RUNNING disable & dense blur(22px) curtain verified');
 
   // 2. Boot page-hook.js + content-slot.js
   const env = createCombinedSandbox();
@@ -411,20 +411,43 @@ function runTests() {
   assert.equal(controller.getCurrentMultiplier(), 1.0);
   assert.equal(controller.getActiveTrackItems().length, 0);
 
-  // Advancing 600ms while Unity has NOT moved must NOT fake RUNNING_UNMASKED or grow multiplier!
-  env.timers.advanceBy(600);
+  // Advancing 450ms while Unity has NOT moved must NOT fake RUNNING_UNMASKED or grow multiplier!
+  env.timers.advanceBy(450);
   assert.equal(controller.getState(), 'STARTING_RUN', 'Must NEVER enter RUNNING_UNMASKED before Unity moves or fires gameplayStart');
   assert.equal(controller.getCurrentMultiplier(), 1.0, 'Multiplier must stay 1.00x while STARTING');
   assert.ok(
     env.dom.canvas.dispatched.filter((e) => e.type === 'click' && e.clientX === 1000 * 0.58 && e.clientY === 600 * 0.84).length >= 2,
-    'Must retry PLAY (0.58, 0.84) + Space every 550ms until Unity actually starts'
+    'Must retry PLAY (0.58, 0.84) + Space every 400ms until Unity actually starts'
   );
 
-  // PokiSDK.gameplayStart() fires -> immediately enters RUNNING_UNMASKED & shows 2D coin overlay
+  // Strict SaveMe / Score curtain lock: even if PokiSDK.gameplayStart() fires while white sheet is visible, curtain stays locked until center clears!
+  const whiteModalBuf = new Uint8Array(64 * 64 * 4);
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const idx = (y * 64 + x) * 4;
+      const inCenter = x >= 22 && x <= 41 && y >= 17 && y <= 44;
+      whiteModalBuf[idx] = inCenter ? 225 : 150;
+      whiteModalBuf[idx + 1] = inCenter ? 228 : 115;
+      whiteModalBuf[idx + 2] = inCenter ? 230 : 85;
+      whiteModalBuf[idx + 3] = 255;
+    }
+  }
+  env.windowObj.__subwaySlotCheckCanvasMotion(whiteModalBuf, env.timers.getNow(), 64, 64);
   env.windowObj.PokiSDK.gameplayStart();
+  assert.equal(controller.getState(), 'STARTING_RUN', 'Curtain must stay locked while center white modal blocks reveal');
+  assert.equal(curtainEl.style.display, 'flex');
+
+  const clearRoadBuf = new Uint8Array(64 * 64 * 4);
+  for (let i = 0; i < clearRoadBuf.length; i += 4) {
+    clearRoadBuf[i] = 150;
+    clearRoadBuf[i + 1] = 115;
+    clearRoadBuf[i + 2] = 85;
+    clearRoadBuf[i + 3] = 255;
+  }
+  env.windowObj.__subwaySlotCheckCanvasMotion(clearRoadBuf, env.timers.getNow() + 60, 64, 64);
   assert.equal(controller.getState(), 'RUNNING_UNMASKED');
   assert.equal(controller.getStatus(), 'RUNNING');
-  assert.equal(curtainEl.style.display, 'none', 'Curtain must be display:none immediately on RUNNING');
+  assert.equal(curtainEl.style.display, 'none', 'Curtain must be display:none immediately on clear RUNNING');
   assert.equal(controller.isMotionPaused(), false);
   assert.equal(overlayCanvas.style.display, 'block');
   assert.equal(env.windowObj.__ssBlockUnitySpace, true);

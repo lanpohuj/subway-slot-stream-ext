@@ -20,13 +20,11 @@
     { value: 5.0, tier: 'jackpot', weight: 6 }
   ];
 
-  const COIN_LOCK_MIN_MS = 1800;
-  const COIN_LOCK_MAX_MS = 2500;
-  const RAIL_TRAVEL_SECONDS = 1.35;
-  const CAMERA_FOCAL = 18;
-  const P_MIN_PERSP = CAMERA_FOCAL / (CAMERA_FOCAL + 69);
-  const P_MAX_PERSP = CAMERA_FOCAL / (CAMERA_FOCAL + 4);
-  const P_JAKE_PERSP = CAMERA_FOCAL / (CAMERA_FOCAL + (1 - 0.90) * 65 + 4);
+  const SAMPLER_W = 160;
+  const SAMPLER_H = 90;
+  const MAX_TRACKED_COINS = 2;
+  const COIN_LOCK_MIN_MS = 1400;
+  const COIN_LOCK_MAX_MS = 2000;
 
   const STATES = {
     IDLE_MASKED: 'IDLE_MASKED',
@@ -74,6 +72,9 @@
   let slotState = { ...DEFAULT_STATE, history: [...DEFAULT_HISTORY] };
   let currentPipelineState = STATES.IDLE_MASKED;
   let backgroundSceneRunning = false;
+  let hasActiveStake = false;
+  let pendingRevealOnCenterClear = false;
+  let centerWhiteModalActive = false;
   let activeBet = 0;
   let runBaseBalance = DEFAULT_BALANCE;
   let playerLane = 1;
@@ -89,6 +90,9 @@
   let lastRailTickMs = 0;
   let nextExitSpawnAtMs = 0;
   let exitSpawnToggle = false;
+  let samplerCanvasEl = null;
+  let samplerCtx = null;
+  let lastLiveSamplerMs = 0;
 
   let prepTimers = [];
   let startFallbackTimer = null;
@@ -276,8 +280,8 @@
     activeCoinTokens = [];
     activeCanvasSparks = [];
     if (overlayCtx && overlayCanvasEl) {
-      const w = Number(overlayCanvasEl.width) || Number(window.innerWidth) || 1280;
-      const h = Number(overlayCanvasEl.height) || Number(window.innerHeight) || 720;
+      const w = Number(overlayCanvasEl.width) || Number(window.innerWidth) || 2560;
+      const h = Number(overlayCanvasEl.height) || Number(window.innerHeight) || 1440;
       if (typeof overlayCtx.clearRect === 'function') {
         overlayCtx.clearRect(0, 0, w, h);
       }
@@ -403,7 +407,7 @@
   }
 
   function computeTotalRunWin(nowMs = Date.now()) {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !hasActiveStake) {
       return 0;
     }
     const timeMult = computeTimeMultiplier(nowMs);
@@ -466,8 +470,9 @@
       displayedBalance = slotState.balance;
       balanceValueEl.textContent = `БАЛАНС: ${formatMoney(slotState.balance)}`;
     }
-    const displayMult = currentPipelineState === STATES.RUNNING_UNMASKED ? currentMultiplier : 1.0;
-    const displayPayout = currentPipelineState === STATES.RUNNING_UNMASKED ? computeTotalRunWin() : 0;
+    const showLiveStake = currentPipelineState === STATES.RUNNING_UNMASKED && hasActiveStake;
+    const displayMult = showLiveStake ? currentMultiplier : 1.0;
+    const displayPayout = showLiveStake ? computeTotalRunWin() : 0;
 
     if (liveMultiplierEl) {
       liveMultiplierEl.textContent = formatMultiplier(displayMult);
@@ -501,7 +506,7 @@
     }
 
     if (mainActionBtnEl && mainActionTitleEl && mainActionSubEl) {
-      if (currentPipelineState === STATES.RUNNING_UNMASKED) {
+      if (currentPipelineState === STATES.RUNNING_UNMASKED && hasActiveStake) {
         const liveWin = computeTotalRunWin();
         mainActionBtnEl.className = 'is-cashout';
         mainActionBtnEl.disabled = false;
@@ -687,11 +692,37 @@
     if (!overlayCtx) {
       return null;
     }
-    const w = Number(window.innerWidth) || 1280;
-    const h = Number(window.innerHeight) || 720;
-    if (overlayCanvasEl.width !== w) overlayCanvasEl.width = w;
-    if (overlayCanvasEl.height !== h) overlayCanvasEl.height = h;
-    return { ctx: overlayCtx, width: w, height: h };
+    const cssW = Number(window.innerWidth) || 1280;
+    const cssH = Number(window.innerHeight) || 720;
+    const dpr = Math.min(2.5, Math.max(1, Number(window.devicePixelRatio) || 1));
+    const pixelW = Math.round(cssW * dpr);
+    const pixelH = Math.round(cssH * dpr);
+    if (overlayCanvasEl.width !== pixelW) overlayCanvasEl.width = pixelW;
+    if (overlayCanvasEl.height !== pixelH) overlayCanvasEl.height = pixelH;
+    if (overlayCanvasEl.style) {
+      overlayCanvasEl.style.width = `${cssW}px`;
+      overlayCanvasEl.style.height = `${cssH}px`;
+    }
+    if (typeof overlayCtx.setTransform === 'function') {
+      overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    return { ctx: overlayCtx, width: cssW, height: cssH, dpr };
+  }
+
+  function ensureSamplerContext() {
+    if (samplerCtx) {
+      return samplerCtx;
+    }
+    if (typeof document.createElement !== 'function') {
+      return null;
+    }
+    samplerCanvasEl = document.createElement('canvas');
+    samplerCanvasEl.width = SAMPLER_W;
+    samplerCanvasEl.height = SAMPLER_H;
+    if (typeof samplerCanvasEl.getContext === 'function') {
+      samplerCtx = samplerCanvasEl.getContext('2d', { willReadFrequently: true });
+    }
+    return samplerCtx;
   }
 
   function drawCircle(ctx, x, y, r, fillStyle, strokeStyle = null, lineWidth = 2) {
@@ -728,68 +759,52 @@
     }
   }
 
-  function computeRailProjection(item, width = 1280, height = 720) {
-    const zProg = Math.max(0, Number(item.zProgress) || 0);
-    const worldZ = (1 - zProg) * 65 + 4;
-    const perspective = CAMERA_FOCAL / (CAMERA_FOCAL + worldZ);
-    const pNorm = (perspective - P_MIN_PERSP) / (P_MAX_PERSP - P_MIN_PERSP);
-
-    const yHorizon = 0.35 * height;
-    const yCamera = 0.90 * height;
-    const groundY = yHorizon + (yCamera - yHorizon) * pNorm;
-
-    const laneSpreadRatio = 0.045 + 0.165 * pNorm;
-    const xNorm = 0.50 + ((Number(item.lane) || 0) - 1) * laneSpreadRatio;
-    const screenX = xNorm * width;
-
-    const scaleAtJake = perspective / P_JAKE_PERSP;
-    const hoverPx = (24 + (Number(item.roofOffset) || 0) * 135) * scaleAtJake;
-    const itemY = groundY - hoverPx;
-    const diameterPx = Math.max(18, Math.min(68, 56 * scaleAtJake));
-
-    return {
-      worldZ: Number(worldZ.toFixed(2)),
-      perspective: Number(perspective.toFixed(4)),
-      pNorm,
-      xNorm: Number(xNorm.toFixed(4)),
-      yNorm: Number((itemY / height).toFixed(4)),
-      screenX: Number(screenX.toFixed(1)),
-      groundY: Number(groundY.toFixed(1)),
-      itemY: Number(itemY.toFixed(1)),
-      diameterPx: Number(diameterPx.toFixed(1))
-    };
+  function traceRoundedStarPolygon(ctx, cx, cy, outerR, innerR, points = 8) {
+    ctx.beginPath();
+    if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function') {
+      const totalVerts = points * 2;
+      for (let i = 0; i < totalVerts; i++) {
+        const angle = -Math.PI / 2 + (i * Math.PI) / points;
+        const rad = i % 2 === 0 ? outerR : innerR;
+        const px = cx + Math.cos(angle) * rad;
+        const py = cy + Math.sin(angle) * rad;
+        if (i === 0) {
+          ctx.moveTo(px, py);
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      if (typeof ctx.closePath === 'function') {
+        ctx.closePath();
+      }
+    } else if (typeof ctx.arc === 'function') {
+      ctx.arc(cx, cy, Math.max(1, outerR), 0, Math.PI * 2);
+    }
   }
 
-  function drawRailMultiplier3D(ctx, proj, item, nowMs) {
-    const x = proj.screenX;
-    const y = proj.itemY;
-    const r = Math.max(9, Math.min(34, proj.diameterPx / 2));
-    const spinPhase = (nowMs / 1000) * 4 + (item.id || 1);
-    const spinSin = Math.sin(spinPhase);
-    const squashX = 0.72 + 0.28 * Math.abs(Math.cos(spinPhase));
-    const rx = Math.max(6, r * squashX);
-    const extrudeX = -spinSin * Math.max(3, r * 0.24);
-    const extrudeY = Math.max(2, r * 0.14);
+  function drawRailMultiplier3D(ctx, screenX, screenY, item, nowMs) {
+    const baseR = Number(item.renderRadius) || 28;
+    const pulse = 1 + 0.04 * Math.sin(nowMs / 180 + (item.id || 1));
+    const r = Math.max(26, Math.min(43, baseR)) * pulse;
+    const bobY = Math.sin(nowMs / 170 + (item.id || 1)) * 2.4;
+    const x = screenX;
+    const y = screenY + bobY;
     const val = Number(item.value) || 1.2;
 
     let palette;
     if (val >= 5.0) {
       palette = {
-        halo: 'rgba(225, 29, 72, 0.42)',
+        halo: 'rgba(244, 63, 94, 0.45)',
         edge: '#881337',
-        rim: '#facc15',
-        innerRing: '#fda4af',
         faceTop: '#fb7185',
         faceMid: '#e11d48',
-        faceBot: '#be123c',
-        text: '#ffffff'
+        faceBot: '#9f1239',
+        text: '#fde047'
       };
     } else if (val >= 2.0) {
       palette = {
-        halo: 'rgba(56, 189, 248, 0.38)',
-        edge: '#0c4a6e',
-        rim: '#38bdf8',
-        innerRing: '#fb923c',
+        halo: 'rgba(56, 189, 248, 0.45)',
+        edge: '#075985',
         faceTop: '#38bdf8',
         faceMid: '#0284c7',
         faceBot: '#0369a1',
@@ -797,54 +812,76 @@
       };
     } else {
       palette = {
-        halo: 'rgba(250, 204, 21, 0.34)',
+        halo: 'rgba(250, 204, 21, 0.48)',
         edge: '#92400e',
-        rim: '#f59e0b',
-        innerRing: '#fef08a',
         faceTop: '#fef08a',
-        faceMid: '#fde047',
-        faceBot: '#eab308',
+        faceMid: '#facc15',
+        faceBot: '#ea580c',
         text: '#ffffff'
       };
     }
 
     ctx.save();
+    ctx.lineJoin = 'round';
 
-    // Perspectivized oval shadow on track ties or train roof
-    drawEllipseSafe(ctx, x, proj.groundY, r * 0.96, Math.max(3, r * 0.30), 'rgba(0, 0, 0, 0.48)');
+    // 1. Perspective dark oval shadow on the rail below coin
+    drawEllipseSafe(ctx, x, screenY + r * 0.96, r * 0.92, Math.max(4, r * 0.28), 'rgba(0, 0, 0, 0.48)');
 
-    // Soft glowing booster aura
-    drawCircle(ctx, x, y, r * 1.28, palette.halo);
+    // 2. Glowing booster halo
+    drawCircle(ctx, x, y, r * 1.24, palette.halo);
 
-    // 3D metallic edge thickness
-    drawEllipseSafe(ctx, x + extrudeX, y + extrudeY, rx, r, palette.edge, '#091e3a', 2.2);
+    // 3. 3D depth extrusion shifted +6px down
+    traceRoundedStarPolygon(ctx, x, y + 6, r, r * 0.80, 8);
+    ctx.fillStyle = palette.edge;
+    if (typeof ctx.fill === 'function') ctx.fill();
+    ctx.strokeStyle = '#091e3a';
+    ctx.lineWidth = 3;
+    if (typeof ctx.stroke === 'function') ctx.stroke();
 
-    // Front bezel rim
-    drawEllipseSafe(ctx, x, y, rx, r, palette.rim, '#091e3a', 2.2);
-
-    // Radiant front face
-    let faceFill = palette.faceMid;
-    if (typeof ctx.createLinearGradient === 'function') {
+    // 4. Front 8-point rounded starburst body with radial gloss gradient
+    let bodyFill = palette.faceMid;
+    if (typeof ctx.createRadialGradient === 'function') {
+      const grad = ctx.createRadialGradient(x - r * 0.25, y - r * 0.3, r * 0.1, x, y, r);
+      grad.addColorStop(0, palette.faceTop);
+      grad.addColorStop(0.58, palette.faceMid);
+      grad.addColorStop(1, palette.faceBot);
+      bodyFill = grad;
+    } else if (typeof ctx.createLinearGradient === 'function') {
       const grad = ctx.createLinearGradient(x, y - r, x, y + r);
       grad.addColorStop(0, palette.faceTop);
-      grad.addColorStop(0.55, palette.faceMid);
+      grad.addColorStop(0.58, palette.faceMid);
       grad.addColorStop(1, palette.faceBot);
-      faceFill = grad;
+      bodyFill = grad;
     }
-    drawEllipseSafe(ctx, x, y, rx * 0.82, r * 0.82, faceFill, palette.innerRing, Math.max(1.4, r * 0.1));
+    traceRoundedStarPolygon(ctx, x, y, r, r * 0.80, 8);
+    ctx.fillStyle = bodyFill;
+    if (typeof ctx.fill === 'function') ctx.fill();
 
-    // Cartoon top gloss highlight
-    drawEllipseSafe(ctx, x - rx * 0.22, y - r * 0.25, rx * 0.24, r * 0.24, 'rgba(255, 255, 255, 0.52)');
+    // Crisp white inner rim + thick ink-blue outer contour
+    traceRoundedStarPolygon(ctx, x, y, r * 0.91, r * 0.72, 8);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3.5;
+    if (typeof ctx.stroke === 'function') ctx.stroke();
 
-    // Bold beveled lettering (strokeText BEFORE fillText so fill stays 100% pure)
+    traceRoundedStarPolygon(ctx, x, y, r, r * 0.80, 8);
+    ctx.strokeStyle = '#091e3a';
+    ctx.lineWidth = 3;
+    if (typeof ctx.stroke === 'function') ctx.stroke();
+
+    // 5. Diagonal top glossy shine
+    drawEllipseSafe(ctx, x - r * 0.24, y - r * 0.28, r * 0.28, r * 0.16, 'rgba(255, 255, 255, 0.45)');
+
+    // 6. Plump arcade Typography (extrusion stroke FIRST, crisp bright fill SECOND)
     const label = item.label || formatShortMultiplier(val);
-    const fontSize = Math.max(9, Math.min(24, Math.round(r * 0.86)));
+    const fontSize = Math.max(20, Math.round(r * 0.78));
     ctx.font = `900 ${fontSize}px "Titan One", "Lilita One", "Rubik", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = Math.max(2.6, r * 0.24);
+    ctx.lineWidth = 7;
+    ctx.strokeText(label, x, y + 3);
+    ctx.lineWidth = 5.5;
     ctx.strokeText(label, x, y + 1);
     ctx.fillStyle = palette.text;
     ctx.fillText(label, x, y + 1);
@@ -852,63 +889,121 @@
     ctx.restore();
   }
 
-  function drawRailMysteryChest3D(ctx, proj, item, nowMs) {
-    const x = proj.screenX;
-    const y = proj.itemY;
-    const r = Math.max(11, Math.min(34, proj.diameterPx / 2));
-    const pulse = 1 + 0.08 * Math.sin(nowMs / 150);
-    const wobble = 0.88 + 0.12 * Math.sin((nowMs / 1000) * 4 + (item.id || 1));
-
-    ctx.save();
-
-    // Perspectivized shadow directly on rail
-    drawEllipseSafe(ctx, x, proj.groundY, r * 1.05, Math.max(3, r * 0.32), 'rgba(0, 0, 0, 0.50)');
-
-    // Rotating emerald/gold portal aura
-    drawCircle(ctx, x, y, r * 1.38 * pulse, 'rgba(74, 222, 128, 0.34)');
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate((nowMs / 500) % (Math.PI * 2));
-    ctx.strokeStyle = '#fde047';
-    ctx.lineWidth = 2;
-    if (typeof ctx.setLineDash === 'function') {
-      ctx.setLineDash([4, 4]);
+  function drawGoldenWing(ctx, anchorX, anchorY, dir, wingLen, wingH) {
+    ctx.beginPath();
+    if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function') {
+      ctx.moveTo(anchorX, anchorY - wingH * 0.2);
+      ctx.lineTo(anchorX + dir * wingLen, anchorY - wingH * 0.82);
+      ctx.lineTo(anchorX + dir * wingLen * 0.78, anchorY - wingH * 0.1);
+      ctx.lineTo(anchorX + dir * wingLen * 0.92, anchorY + wingH * 0.25);
+      ctx.lineTo(anchorX + dir * wingLen * 0.56, anchorY + wingH * 0.56);
+      ctx.lineTo(anchorX, anchorY + wingH * 0.35);
+      if (typeof ctx.closePath === 'function') ctx.closePath();
+    } else if (typeof ctx.arc === 'function') {
+      ctx.arc(anchorX + dir * wingLen * 0.45, anchorY, Math.max(4, wingH * 0.45), 0, Math.PI * 2);
     }
-    drawCircle(ctx, 0, 0, r * 1.24, null, '#fde047', 2);
-    ctx.restore();
+    ctx.fillStyle = '#fde047';
+    if (typeof ctx.fill === 'function') ctx.fill();
+    ctx.strokeStyle = '#091e3a';
+    ctx.lineWidth = 2.6;
+    if (typeof ctx.stroke === 'function') ctx.stroke();
+  }
 
-    // 3D Mystery Box / Exit Portal chest silhouette
-    const boxW = r * 1.75 * wobble;
-    const boxH = r * 1.45;
+  function drawRailMysteryChest3D(ctx, screenX, screenY, item, nowMs) {
+    const baseR = Number(item.renderRadius) || 40;
+    const pulse = 1 + 0.05 * Math.sin(nowMs / 150);
+    const r = Math.max(38, Math.min(48, baseR)) * pulse;
+    const bobY = Math.sin(nowMs / 160 + (item.id || 1)) * 2.8;
+    const x = screenX;
+    const y = screenY + bobY;
+
+    ctx.save();
+    ctx.lineJoin = 'round';
+
+    // Perspective oval shadow
+    drawEllipseSafe(ctx, x, screenY + r * 0.95, r * 1.15, Math.max(5, r * 0.30), 'rgba(0, 0, 0, 0.52)');
+
+    // Radiant emerald-gold portal halo
+    drawCircle(ctx, x, y, r * 1.32, 'rgba(74, 222, 128, 0.36)');
+
+    // Symmetrical left & right golden wings
+    const boxW = r * 1.82;
+    const boxH = r * 1.24;
+    drawGoldenWing(ctx, x - boxW * 0.44, y - boxH * 0.04, -1, r * 0.62, r * 0.68);
+    drawGoldenWing(ctx, x + boxW * 0.44, y - boxH * 0.04, 1, r * 0.62, r * 0.68);
+
+    // Emerald 3D case shifted +6px down for depth
     const bx = x - boxW / 2;
     const by = y - boxH / 2;
-
     if (typeof ctx.fillRect === 'function') {
-      ctx.fillStyle = '#14532d';
-      ctx.fillRect(bx + 3, by + 4, boxW, boxH);
-      ctx.fillStyle = '#16a34a';
-      ctx.fillRect(bx, by, boxW, boxH);
-      ctx.fillStyle = '#fde047';
-      ctx.fillRect(bx - 2, by - Math.max(3, boxH * 0.16), boxW + 4, Math.max(6, boxH * 0.34));
+      ctx.fillStyle = '#064e3b';
+      ctx.fillRect(bx, by + 6, boxW, boxH);
       if (typeof ctx.strokeRect === 'function') {
         ctx.strokeStyle = '#091e3a';
-        ctx.lineWidth = Math.max(1.8, r * 0.12);
+        ctx.lineWidth = 3;
+        ctx.strokeRect(bx, by + 6, boxW, boxH);
+      }
+
+      let bodyFill = '#16a34a';
+      if (typeof ctx.createLinearGradient === 'function') {
+        const grad = ctx.createLinearGradient(x, by, x, by + boxH);
+        grad.addColorStop(0, '#4ade80');
+        grad.addColorStop(0.55, '#16a34a');
+        grad.addColorStop(1, '#14532d');
+        bodyFill = grad;
+      }
+      ctx.fillStyle = bodyFill;
+      ctx.fillRect(bx, by, boxW, boxH);
+
+      if (typeof ctx.strokeRect === 'function') {
+        ctx.strokeStyle = '#bbf7d0';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(bx + 2.5, by + 2.5, boxW - 5, boxH - 5);
+        ctx.strokeStyle = '#091e3a';
+        ctx.lineWidth = 3;
         ctx.strokeRect(bx, by, boxW, boxH);
       }
     } else {
-      drawEllipseSafe(ctx, x, y, boxW * 0.5, boxH * 0.5, '#16a34a', '#091e3a', 2);
+      drawEllipseSafe(ctx, x, y, boxW * 0.5, boxH * 0.5, '#16a34a', '#091e3a', 3);
     }
 
-    const fontSize = Math.max(8, Math.min(15, Math.round(r * 0.52)));
+    // Golden 3-point crown on top of the chest
+    ctx.beginPath();
+    if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function') {
+      const crownBaseY = by + 2;
+      const cw = boxW * 0.46;
+      const ch = r * 0.36;
+      ctx.moveTo(x - cw * 0.5, crownBaseY);
+      ctx.lineTo(x - cw * 0.58, crownBaseY - ch * 0.85);
+      ctx.lineTo(x - cw * 0.22, crownBaseY - ch * 0.42);
+      ctx.lineTo(x, crownBaseY - ch);
+      ctx.lineTo(x + cw * 0.22, crownBaseY - ch * 0.42);
+      ctx.lineTo(x + cw * 0.58, crownBaseY - ch * 0.85);
+      ctx.lineTo(x + cw * 0.5, crownBaseY);
+      if (typeof ctx.closePath === 'function') ctx.closePath();
+    } else if (typeof ctx.arc === 'function') {
+      ctx.arc(x, by - r * 0.14, r * 0.22, 0, Math.PI * 2);
+    }
+    ctx.fillStyle = '#fde047';
+    if (typeof ctx.fill === 'function') ctx.fill();
+    ctx.strokeStyle = '#091e3a';
+    ctx.lineWidth = 2.6;
+    if (typeof ctx.stroke === 'function') ctx.stroke();
+
+    // Diagonal glass gloss
+    drawEllipseSafe(ctx, x - boxW * 0.2, by + boxH * 0.24, boxW * 0.24, boxH * 0.12, 'rgba(255, 255, 255, 0.36)');
+
+    // Bold "ЗАБРАТЬ" lettering
+    const fontSize = Math.max(15, Math.min(20, Math.round(r * 0.44)));
     ctx.font = `900 ${fontSize}px "Titan One", "Lilita One", "Rubik", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = Math.max(2.4, r * 0.22);
-    ctx.strokeText('ЗАБРАТЬ', x, y + Math.max(2, boxH * 0.12));
+    ctx.lineWidth = 6;
+    ctx.strokeText('ЗАБРАТЬ', x, y + 3);
     ctx.fillStyle = '#ffffff';
-    ctx.fillText('ЗАБРАТЬ', x, y + Math.max(2, boxH * 0.12));
+    ctx.fillText('ЗАБРАТЬ', x, y + 3);
 
     ctx.restore();
   }
@@ -923,24 +1018,20 @@
       ctx.clearRect(0, 0, width, height);
     }
 
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving || centerWhiteModalActive) {
       return false;
     }
 
-    for (const item of activeCoinTokens) {
-      if (item.resolved && item.collected) continue;
-      if (item.zProgress > 1.15) continue;
-      const proj = computeRailProjection(item, width, height);
-      item.worldZ = proj.worldZ;
-      item.perspective = proj.perspective;
-      item.xNorm = proj.xNorm;
-      item.yNorm = proj.yNorm;
-      item.diameterPx = proj.diameterPx;
-
-      if (item.kind === 'cashout' || item.kind === 'exit') {
-        drawRailMysteryChest3D(ctx, proj, item, nowMs);
-      } else {
-        drawRailMultiplier3D(ctx, proj, item, nowMs);
+    if (hasActiveStake) {
+      for (const item of activeCoinTokens) {
+        if (item.resolved) continue;
+        const screenX = (Number(item.xNorm) || 0.5) * width;
+        const screenY = (Number(item.yNorm) || 0.5) * height;
+        if (item.kind === 'cashout' || item.kind === 'exit') {
+          drawRailMysteryChest3D(ctx, screenX, screenY, item, nowMs);
+        } else {
+          drawRailMultiplier3D(ctx, screenX, screenY, item, nowMs);
+        }
       }
     }
 
@@ -992,19 +1083,41 @@
           }
         : rollLockedCoinSpec(nowMs);
 
+    const xNorm =
+      typeof options.xNorm === 'number'
+        ? options.xNorm
+        : typeof cluster.xNorm === 'number'
+          ? cluster.xNorm
+          : 0.5 + ((typeof options.lane === 'number' ? options.lane : typeof cluster.lane === 'number' ? cluster.lane : 1) - 1) * 0.14;
+    const yNorm =
+      typeof options.yNorm === 'number'
+        ? options.yNorm
+        : typeof cluster.yNorm === 'number'
+          ? cluster.yNorm
+          : 0.40;
     const lane =
       typeof options.lane === 'number'
         ? options.lane
         : typeof cluster.lane === 'number'
           ? cluster.lane
-          : 1;
-    const roofOffset =
-      typeof options.roofOffset === 'number'
-        ? options.roofOffset
-        : cluster && typeof cluster.roofOffset === 'number'
-          ? cluster.roofOffset
-          : 0;
-    const zProgress = typeof options.zProgress === 'number' ? options.zProgress : 0.0;
+          : xNorm < 0.43
+            ? 0
+            : xNorm > 0.57
+              ? 2
+              : 1;
+    const gridX = typeof cluster.gridX === 'number' ? cluster.gridX : xNorm * SAMPLER_W;
+    const gridY = typeof cluster.gridY === 'number' ? cluster.gridY : yNorm * SAMPLER_H;
+    const rawCoinRadius =
+      typeof options.coinRadius === 'number'
+        ? options.coinRadius
+        : typeof cluster.coinRadius === 'number'
+          ? cluster.coinRadius
+          : 16;
+    const baseRenderRadius = Math.max(26, Math.min(43, rawCoinRadius * 1.65));
+    const renderRadius =
+      spec.kind === 'cashout' || spec.kind === 'exit'
+        ? Number(Math.max(38, Math.min(48, baseRenderRadius * 1.18)).toFixed(1))
+        : Number(baseRenderRadius.toFixed(1));
 
     const token = {
       id: nextCoinTokenId++,
@@ -1013,25 +1126,20 @@
       tier: spec.tier,
       label: spec.label,
       lane,
-      roofOffset,
-      zProgress,
-      worldZ: (1 - zProgress) * 65 + 4,
-      perspective: CAMERA_FOCAL / (CAMERA_FOCAL + (1 - zProgress) * 65 + 4),
-      xNorm: typeof cluster.xNorm === 'number' ? cluster.xNorm : 0.5 + (lane - 1) * 0.045,
-      yNorm: typeof cluster.yNorm === 'number' ? cluster.yNorm : 0.35,
-      diameterPx: 20,
+      gridX,
+      gridY,
+      xNorm: Number(xNorm.toFixed(4)),
+      yNorm: Number(yNorm.toFixed(4)),
+      coinRadius: rawCoinRadius,
+      renderRadius,
+      diameterPx: Number((renderRadius * 2).toFixed(1)),
       spawnedAtMs: nowMs,
       lastMatchedMs: nowMs,
+      missingSinceMs: 0,
       resolved: false,
       collected: false,
       missed: false
     };
-    const proj = computeRailProjection(token, Number(window.innerWidth) || 1280, Number(window.innerHeight) || 720);
-    token.worldZ = proj.worldZ;
-    token.perspective = proj.perspective;
-    token.xNorm = proj.xNorm;
-    token.yNorm = proj.yNorm;
-    token.diameterPx = proj.diameterPx;
 
     activeCoinTokens.push(token);
     return token;
@@ -1042,6 +1150,9 @@
    * and update Balance + Live Payout synchronously on the exact same millisecond.
    */
   function onMultiplierPickedUp(item, nowMs = Date.now()) {
+    if (!hasActiveStake || currentPipelineState !== STATES.RUNNING_UNMASKED) {
+      return;
+    }
     const val = Number(item && item.value) || 1.2;
     const bonusDelta = Number(Math.max(0.05, val - 1).toFixed(2));
     const prevBalance = slotState.balance;
@@ -1072,21 +1183,14 @@
   }
 
   function triggerInGameCashout() {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !hasActiveStake) {
       return false;
     }
-    const totalWin = computeTotalRunWin(Date.now());
-    const screenW = Number(window.innerWidth) || 1280;
-    const screenH = Number(window.innerHeight) || 720;
-    spawnSparkBurst();
-    spawnCanvasSparks(screenW * 0.5, screenH * 0.68, '#4ade80');
-    spawnPopupText(`+${formatMoney(totalWin)}`, 'ss-cashout-banner', 1100);
-    playCoinChime();
     return cashOutRun();
   }
 
   function collectCoinToken(token, nowMs = Date.now()) {
-    if (!token || token.resolved) {
+    if (!token || token.resolved || !hasActiveStake) {
       return false;
     }
     token.resolved = true;
@@ -1105,108 +1209,288 @@
     return true;
   }
 
-  function spawnAnchoredRailItemFromScan(nowMs = Date.now()) {
-    const scan = latestRadarScan;
-    let lane = Math.floor(Math.random() * 3);
-    let roofOffset = 0;
+  function extractCoinBlobs160x90(rgbaData, w = SAMPLER_W, h = SAMPLER_H) {
+    if (!rgbaData || rgbaData.length < w * h * 4) {
+      return [];
+    }
+    const total = w * h;
+    const goldMask = new Uint8Array(total);
+    const visited = new Uint8Array(total);
+    const xStart = Math.max(0, Math.floor(w * 0.30));
+    const xEnd = Math.min(w - 1, Math.floor(w * 0.70));
+    const yStart = Math.max(0, Math.floor(h * 0.32));
+    const yEnd = Math.min(h - 1, Math.floor(h * 0.78));
 
-    if (scan) {
-      const clusters = Array.isArray(scan.coinClusters) ? scan.coinClusters : [];
-      const aheadCoin = clusters.find((c) => c.yNorm >= 0.22 && c.yNorm <= 0.58);
-      if (aheadCoin) {
-        lane = aheadCoin.lane;
-        const onRoof = aheadCoin.yNorm <= 0.34 && scan.obstacles && scan.obstacles[lane];
-        roofOffset = onRoof ? 0.28 : 0;
-      } else if (typeof scan.upperCoinLane === 'number' && scan.upperCoinLane >= 0) {
-        lane = scan.upperCoinLane;
-      } else if (typeof scan.coinLane === 'number' && scan.coinLane >= 0) {
-        lane = scan.coinLane;
-      } else if (scan.lanesOpen) {
-        const openLanes = [0, 1, 2].filter((l) => scan.lanesOpen[l]);
-        if (openLanes.length > 0) {
-          lane = openLanes[Math.floor(Math.random() * openLanes.length)];
+    for (let y = yStart; y <= yEnd; y++) {
+      for (let x = xStart; x <= xEnd; x++) {
+        const pIdx = y * w + x;
+        const idx = pIdx * 4;
+        const r = rgbaData[idx];
+        const g = rgbaData[idx + 1];
+        const b = rgbaData[idx + 2];
+        if (r >= 230 && g >= 165 && g <= 228 && b <= 55 && r - b >= 180) {
+          goldMask[pIdx] = 1;
         }
       }
     }
 
-    return lockCoinToken({ lane, roofOffset }, { zProgress: 0.0, lane, roofOffset }, nowMs);
+    const cssW = Number(window.innerWidth) || 1280;
+    const cssH = Number(window.innerHeight) || 720;
+    const maxBox = w === SAMPLER_W ? 9 : Math.max(6, Math.round((9 * w) / SAMPLER_W));
+    const blobs = [];
+    const queue = [];
+    const dirs = [
+      [-1, -1], [0, -1], [1, -1],
+      [-1, 0],           [1, 0],
+      [-1, 1],  [0, 1],  [1, 1]
+    ];
+
+    for (let y = yStart; y <= yEnd; y++) {
+      for (let x = xStart; x <= xEnd; x++) {
+        const startIdx = y * w + x;
+        if (!goldMask[startIdx] || visited[startIdx]) continue;
+
+        visited[startIdx] = 1;
+        queue.length = 0;
+        queue.push(startIdx);
+
+        let head = 0;
+        let count = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let minX = x;
+        let maxX = x;
+        let minY = y;
+        let maxY = y;
+
+        while (head < queue.length) {
+          const cur = queue[head++];
+          const cy = Math.floor(cur / w);
+          const cx = cur - cy * w;
+          count += 1;
+          sumX += cx;
+          sumY += cy;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+
+          for (const [dx, dy] of dirs) {
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx < xStart || nx > xEnd || ny < yStart || ny > yEnd) continue;
+            const nIdx = ny * w + nx;
+            if (goldMask[nIdx] && !visited[nIdx]) {
+              visited[nIdx] = 1;
+              queue.push(nIdx);
+            }
+          }
+        }
+
+        const bboxW = maxX - minX + 1;
+        const bboxH = maxY - minY + 1;
+        if (count < 3 || bboxW < 2 || bboxW > maxBox || bboxH < 2 || bboxH > maxBox) {
+          continue;
+        }
+
+        const meanX = sumX / count + 0.5;
+        const meanY = sumY / count + 0.5;
+        const xNorm = meanX / w;
+        const yNorm = meanY / h;
+        const gridX = xNorm * SAMPLER_W;
+        const gridY = yNorm * SAMPLER_H;
+        const lane = xNorm < 0.43 ? 0 : xNorm > 0.57 ? 2 : 1;
+        const coinRadius = Number(Math.max((bboxW * (cssW / w)) / 2, (bboxH * (cssH / h)) / 2).toFixed(1));
+        const renderRadius = Number(Math.max(26, Math.min(43, coinRadius * 1.65)).toFixed(1));
+
+        blobs.push({
+          gridX: Number(gridX.toFixed(2)),
+          gridY: Number(gridY.toFixed(2)),
+          xNorm: Number(xNorm.toFixed(4)),
+          yNorm: Number(yNorm.toFixed(4)),
+          bboxW,
+          bboxH,
+          count,
+          lane,
+          coinRadius,
+          renderRadius,
+          diameterPx: Number((renderRadius * 2).toFixed(1))
+        });
+      }
+    }
+
+    blobs.sort((a, b) => a.yNorm - b.yNorm);
+    return blobs;
   }
 
-  /**
-   * 60 FPS persistent world-space rail physics (zProgress += dt / 1.35):
-   * Objects NEVER blink or vanish early while zProgress < 0.86!
-   * Pickups trigger strictly in [0.86, 0.96] on Jake's lane; misses ride smoothly to 1.15 before cleanup.
-   */
-  function updateRailItems60Fps(nowMs = Date.now()) {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
-      return;
+  function updateTrackedCoinsFromBlobs(blobs, nowMs = Date.now()) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving || !hasActiveStake || centerWhiteModalActive) {
+      activeCoinTokens = [];
+      return [];
     }
 
-    const dt = lastRailTickMs > 0 ? Math.min(0.1, Math.max(0, (nowMs - lastRailTickMs) / 1000)) : 0;
-    lastRailTickMs = nowMs;
+    const list = Array.isArray(blobs) ? blobs : [];
+    const normalized = list.map((b) => {
+      const xNorm = typeof b.xNorm === 'number' ? b.xNorm : 0.5;
+      const yNorm = typeof b.yNorm === 'number' ? b.yNorm : 0.45;
+      const gridX = typeof b.gridX === 'number' ? b.gridX : xNorm * SAMPLER_W;
+      const gridY = typeof b.gridY === 'number' ? b.gridY : yNorm * SAMPLER_H;
+      const coinRadius = typeof b.coinRadius === 'number' ? b.coinRadius : Math.max(12, Math.min(26, ((b.diameterPx || 32) / 2)));
+      const renderRadius = typeof b.renderRadius === 'number' ? b.renderRadius : Math.max(26, Math.min(43, coinRadius * 1.65));
+      return {
+        ...b,
+        gridX,
+        gridY,
+        xNorm,
+        yNorm,
+        lane: typeof b.lane === 'number' ? b.lane : xNorm < 0.43 ? 0 : xNorm > 0.57 ? 2 : 1,
+        coinRadius,
+        renderRadius
+      };
+    });
 
-    if (activeCoinTokens.length === 0 && nowMs >= nextCoinLockAtMs) {
-      spawnAnchoredRailItemFromScan(nowMs);
-      nextCoinLockAtMs = nowMs + COIN_LOCK_MIN_MS + Math.floor(Math.random() * (COIN_LOCK_MAX_MS - COIN_LOCK_MIN_MS + 1));
-    }
-
+    const used = new Set();
     const survivors = [];
-    for (const item of activeCoinTokens) {
-      if (dt > 0) {
-        item.zProgress = Number((item.zProgress + dt / RAIL_TRAVEL_SECONDS).toFixed(4));
-      }
 
-      if (!item.resolved && item.zProgress >= 0.86 && item.zProgress <= 0.96 && item.lane === playerLane) {
-        item.resolved = true;
-        item.collected = true;
-        if (item.kind === 'cashout' || item.kind === 'exit') {
-          activeCoinTokens = [];
-          triggerInGameCashout();
-          return;
+    for (const token of activeCoinTokens) {
+      if (token.resolved) continue;
+
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < normalized.length; i++) {
+        if (used.has(i)) continue;
+        const b = normalized[i];
+        const dx = Math.abs(b.gridX - token.gridX);
+        const dySigned = b.gridY - token.gridY;
+        if (dx <= 12 && dySigned >= -4 && dySigned <= 14) {
+          const score = (dySigned >= 0 ? 0 : 8) + Math.hypot(dx, dySigned * 0.85);
+          if (score < bestDist) {
+            bestDist = score;
+            bestIdx = i;
+          }
         }
-        onMultiplierPickedUp(item, nowMs);
-        continue;
       }
 
-      if (!item.resolved && item.zProgress > 0.96) {
-        item.resolved = true;
-        item.missed = true;
+      if (bestIdx !== -1) {
+        used.add(bestIdx);
+        const b = normalized[bestIdx];
+        token.gridX = b.gridX;
+        token.gridY = b.gridY;
+        token.xNorm = Number(b.xNorm.toFixed(4));
+        token.yNorm = Number(b.yNorm.toFixed(4));
+        token.lane = b.lane;
+        token.coinRadius = b.coinRadius;
+        token.renderRadius =
+          token.kind === 'cashout' || token.kind === 'exit'
+            ? Number(Math.max(38, Math.min(48, b.renderRadius * 1.18)).toFixed(1))
+            : Number(Math.max(26, Math.min(43, b.renderRadius)).toFixed(1));
+        token.diameterPx = Number((token.renderRadius * 2).toFixed(1));
+        token.lastMatchedMs = nowMs;
+        token.missingSinceMs = 0;
+        survivors.push(token);
+      } else {
+        if (!token.missingSinceMs) {
+          token.missingSinceMs = nowMs;
+        }
+        // If coin vanished right inside Jake's pickup window on Jake's lane -> eaten by Jake!
+        if (token.yNorm >= 0.64 && token.yNorm <= 0.80 && token.lane === playerLane) {
+          token.resolved = true;
+          token.collected = true;
+          if (token.kind === 'cashout' || token.kind === 'exit') {
+            activeCoinTokens = [];
+            triggerInGameCashout();
+            return [];
+          }
+          onMultiplierPickedUp(token, nowMs);
+          continue;
+        }
+        // Past bottom screen edge -> silent miss
+        if (token.yNorm > 0.80) {
+          token.resolved = true;
+          token.missed = true;
+          continue;
+        }
+        // Clean miss outside pickup zone (> 90ms occlusion / lane departure) -> silent remove
+        if (nowMs - token.missingSinceMs >= 90) {
+          token.resolved = true;
+          token.missed = true;
+          continue;
+        }
+        survivors.push(token);
       }
-
-      if (item.zProgress > 1.15) {
-        continue;
-      }
-
-      survivors.push(item);
     }
 
     activeCoinTokens = survivors;
+
+    if (activeCoinTokens.length < MAX_TRACKED_COINS && (activeCoinTokens.length === 0 || nowMs >= nextCoinLockAtMs)) {
+      let candidate = null;
+      for (let i = 0; i < normalized.length; i++) {
+        if (used.has(i)) continue;
+        const b = normalized[i];
+        if (b.yNorm < 0.34 || b.yNorm > 0.55) continue;
+        const farEnough = activeCoinTokens.every(
+          (ex) => Math.hypot(b.gridX - ex.gridX, b.gridY - ex.gridY) >= 12
+        );
+        if (farEnough) {
+          candidate = b;
+          break;
+        }
+      }
+      if (candidate) {
+        lockCoinToken(candidate, {}, nowMs);
+        nextCoinLockAtMs = nowMs + COIN_LOCK_MIN_MS + Math.floor(Math.random() * (COIN_LOCK_MAX_MS - COIN_LOCK_MIN_MS + 1));
+      }
+    }
+
+    return activeCoinTokens;
+  }
+
+  function processCoinFrame160x90(rgbaData, nowMs = Date.now(), w = SAMPLER_W, h = SAMPLER_H) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
+      return [];
+    }
+    const blobs = extractCoinBlobs160x90(rgbaData, w, h);
+    updateTrackedCoinsFromBlobs(blobs, nowMs);
     renderOverlayCanvas(nowMs);
+    return blobs;
+  }
+
+  function sampleUnityCoins60Fps(nowMs = Date.now()) {
+    const unityCanvas = document.querySelector('#canvas, #unity-canvas, canvas:not(#ss-ingame-2d-overlay)');
+    const ctx = ensureSamplerContext();
+    if (!unityCanvas || !ctx || typeof ctx.drawImage !== 'function' || typeof ctx.getImageData !== 'function') {
+      return false;
+    }
+    if (Number(unityCanvas.width) === 0 || Number(unityCanvas.height) === 0) {
+      return false;
+    }
+    try {
+      ctx.drawImage(unityCanvas, 0, 0, SAMPLER_W, SAMPLER_H);
+      const img = ctx.getImageData(0, 0, SAMPLER_W, SAMPLER_H);
+      if (!img || !img.data || img.data.length < SAMPLER_W * SAMPLER_H * 4) {
+        return false;
+      }
+      lastLiveSamplerMs = nowMs;
+      processCoinFrame160x90(img.data, nowMs, SAMPLER_W, SAMPLER_H);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   function syncCoinsWithRadar(coinClusters, nowMs = Date.now()) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return;
     }
-    // Never allow radar frames to prematurely delete or collect existing rail objects (zProgress < 0.86);
-    // only anchor the NEXT spawned item at zProgress=0.0 onto real coin lane/roof!
-    if (activeCoinTokens.length === 0 && nowMs >= nextCoinLockAtMs) {
-      if (Array.isArray(coinClusters) && coinClusters.length > 0) {
-        const aheadCoin = coinClusters.find((c) => c.yNorm >= 0.22 && c.yNorm <= 0.58) || coinClusters[0];
-        const onRoof = aheadCoin.yNorm <= 0.34 && latestRadarScan && latestRadarScan.obstacles && latestRadarScan.obstacles[aheadCoin.lane];
-        lockCoinToken(
-          { lane: aheadCoin.lane, roofOffset: onRoof ? 0.28 : 0 },
-          { zProgress: 0.0, lane: aheadCoin.lane, roofOffset: onRoof ? 0.28 : 0 },
-          nowMs
-        );
-        nextCoinLockAtMs = nowMs + COIN_LOCK_MIN_MS + Math.floor(Math.random() * (COIN_LOCK_MAX_MS - COIN_LOCK_MIN_MS + 1));
-      }
+    if (lastLiveSamplerMs > 0 && nowMs - lastLiveSamplerMs <= 100) {
+      return;
     }
+    updateTrackedCoinsFromBlobs(Array.isArray(coinClusters) ? coinClusters : [], nowMs);
     renderOverlayCanvas(nowMs);
   }
 
   function checkExplicitAutoCashout(nowMs = Date.now()) {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving || !hasActiveStake) {
       return false;
     }
     if (slotState.autoCashoutEnabled && computeTimeMultiplier(nowMs) >= slotState.autoCashoutMult) {
@@ -1220,8 +1504,15 @@
     if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return;
     }
-    currentMultiplier = computeCurrentMultiplier(nowMs);
-    updateRailItems60Fps(nowMs);
+    if (hasActiveStake) {
+      currentMultiplier = computeCurrentMultiplier(nowMs);
+    } else {
+      currentMultiplier = 1.0;
+    }
+    const sampledLive = sampleUnityCoins60Fps(nowMs);
+    if (!sampledLive) {
+      renderOverlayCanvas(nowMs);
+    }
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return;
     }
@@ -1350,6 +1641,9 @@
 
     if (nextEnabled) {
       if (currentPipelineState === STATES.RUNNING_UNMASKED) {
+        if (!hasActiveStake) {
+          startBetRun();
+        }
         startBotPlayLoop();
       } else if (currentPipelineState !== STATES.STARTING_RUN) {
         scheduleAutoPlayRestart(1200);
@@ -1708,7 +2002,7 @@
       mainActionBtnEl.appendChild(mainActionTitleEl);
       mainActionBtnEl.appendChild(mainActionSubEl);
       mainActionBtnEl.addEventListener('click', () => {
-        if (currentPipelineState === STATES.RUNNING_UNMASKED) {
+        if (currentPipelineState === STATES.RUNNING_UNMASKED && hasActiveStake) {
           cashOutRun();
         } else {
           startBetRun();
@@ -1858,6 +2152,9 @@
     postToMain('STOP_UNITY_START_WAIT');
 
     currentPipelineState = STATES.RUNNING_UNMASKED;
+    hasActiveStake = true;
+    pendingRevealOnCenterClear = false;
+    centerWhiteModalActive = false;
     setBetArmedAttr(true);
     playerLane = 1;
     latestRadarScan = null;
@@ -1866,10 +2163,11 @@
     pausedTotalMs = 0;
     runStartMs = Date.now();
     lastRailTickMs = runStartMs;
+    lastLiveSamplerMs = 0;
     runBonusMultiplier = 0;
     runLiveCredited = 0;
     currentMultiplier = 1.0;
-    nextCoinLockAtMs = runStartMs + 350;
+    nextCoinLockAtMs = runStartMs + 250;
     nextExitSpawnAtMs = runStartMs + 8000 + Math.floor(Math.random() * 2001);
 
     setMaskState({ masked: false, runActive: true, status: 'RUNNING' });
@@ -1884,16 +2182,45 @@
 
   /**
    * Strict synchronized bet start:
-   * Enters STARTING_RUN (1.00x, zero growth, zero coin overlay) and waits until
-   * page-hook.js confirms real Unity movement / PokiSDK.gameplayStart().
+   * - If already RUNNING_UNMASKED without an active stake (post-cashout in-run re-bet),
+   *   arms a new round seamlessly at 0ms without closing the game!
+   * - Otherwise enters STARTING_RUN (masked) until page-hook confirms Unity movement + clear center.
    */
   function startBetRun() {
-    if (currentPipelineState === STATES.STARTING_RUN || currentPipelineState === STATES.RUNNING_UNMASKED) {
+    const desiredBet = Number(slotState.bet) || 0;
+    if (slotState.balance <= 0 || desiredBet <= 0) {
       return false;
     }
 
-    const desiredBet = Number(slotState.bet) || 0;
-    if (slotState.balance <= 0 || desiredBet <= 0) {
+    if (currentPipelineState === STATES.RUNNING_UNMASKED) {
+      if (hasActiveStake) {
+        return false;
+      }
+      const nowMs = Date.now();
+      activeBet = Math.min(slotState.balance, desiredBet);
+      slotState.balance = Number((slotState.balance - activeBet).toFixed(2));
+      runBaseBalance = slotState.balance;
+      displayedBalance = slotState.balance;
+      hasActiveStake = true;
+      setBetArmedAttr(true);
+      runStartMs = nowMs;
+      pausedStartedAtMs = 0;
+      pausedTotalMs = 0;
+      runBonusMultiplier = 0;
+      runLiveCredited = 0;
+      currentMultiplier = 1.0;
+      activeCoinTokens = [];
+      lastLiveSamplerMs = 0;
+      nextCoinLockAtMs = nowMs + 250;
+      nextExitSpawnAtMs = nowMs + 8000 + Math.floor(Math.random() * 2001);
+      persistState();
+      setMaskState({ masked: false, runActive: true, status: 'RUNNING' });
+      setDisplaySafe(overlayCanvasEl, 'block');
+      renderAllUI();
+      return true;
+    }
+
+    if (currentPipelineState === STATES.STARTING_RUN) {
       return false;
     }
 
@@ -1901,6 +2228,8 @@
     slotState.balance = Number((slotState.balance - activeBet).toFixed(2));
     runBaseBalance = slotState.balance;
     displayedBalance = slotState.balance;
+    hasActiveStake = true;
+    pendingRevealOnCenterClear = false;
     persistState();
 
     clearPrepTimers();
@@ -1935,11 +2264,9 @@
     ) {
       return false;
     }
-
-    clearStartFallbackTimer();
-    clearBotTimers();
-    clearOverlayAndCoins();
-    stopMultiplierLoop();
+    if (!hasActiveStake && typeof explicitPayoutOverride !== 'number') {
+      return false;
+    }
 
     const nowMs = Date.now();
     if (currentPipelineState === STATES.RUNNING_UNMASKED && typeof explicitPayoutOverride !== 'number') {
@@ -1965,15 +2292,64 @@
       triggerBalanceFlashAndCountUp(prevBal, finalSettledBalance);
     }
 
-    currentPipelineState = STATES.CASHED_OUT_MASKED;
     pushHistoryMultiplier(lockedMult);
+
+    // Seamless in-run cashout: credit balance, flash top celebratory banner & keep Jake running!
+    if (currentPipelineState === STATES.RUNNING_UNMASKED) {
+      const screenW = Number(window.innerWidth) || 1280;
+      const screenH = Number(window.innerHeight) || 720;
+      spawnSparkBurst();
+      spawnCanvasSparks(screenW * 0.5, screenH * 0.68, '#4ade80');
+      spawnPopupText(`ВЫИГРЫШ ЗАБРАН: +${formatMoney(totalWin)}!`, 'ss-cashout-banner', 1600);
+      playCoinChime();
+
+      activeCoinTokens = [];
+      runStartMs = nowMs;
+      pausedTotalMs = 0;
+      pausedStartedAtMs = 0;
+      runBonusMultiplier = 0;
+      runLiveCredited = 0;
+      currentMultiplier = 1.0;
+      lastLiveSamplerMs = 0;
+      nextExitSpawnAtMs = nowMs + 8000 + Math.floor(Math.random() * 2001);
+
+      if (slotState.autoPlayEnabled && slotState.balance > 0 && Number(slotState.bet) > 0) {
+        activeBet = Math.min(slotState.balance, Number(slotState.bet) || 0);
+        slotState.balance = Number((slotState.balance - activeBet).toFixed(2));
+        runBaseBalance = slotState.balance;
+        displayedBalance = slotState.balance;
+        hasActiveStake = activeBet > 0;
+        setBetArmedAttr(hasActiveStake);
+        nextCoinLockAtMs = nowMs + 350;
+      } else {
+        hasActiveStake = false;
+        activeBet = 0;
+        setBetArmedAttr(false);
+      }
+
+      persistState();
+      currentPipelineState = STATES.RUNNING_UNMASKED;
+      setMaskState({ masked: false, runActive: true, status: 'RUNNING' });
+      setDisplaySafe(overlayCanvasEl, 'block');
+      renderAllUI();
+      renderOverlayCanvas(nowMs);
+      return true;
+    }
+
+    clearStartFallbackTimer();
+    clearBotTimers();
+    clearOverlayAndCoins();
+    stopMultiplierLoop();
+
+    hasActiveStake = false;
+    currentPipelineState = STATES.CASHED_OUT_MASKED;
     setBetArmedAttr(false);
     setMaskState({ masked: true, runActive: false, status: 'WIN' });
 
     renderCurtain({
       mode: 'win',
       badge: 'ВЫИГРЫШ',
-      title: isExplicitOverride ? `ВЫИГРЫШ ЗАБРАН! +${totalWin} €` : 'ВЫИГРЫШ ЗАЧИСЛЕН!',
+      title: `ВЫИГРЫШ ЗАБРАН: +${formatMoney(totalWin)}!`,
       payout: `+ ${formatMoney(totalWin)}`,
       mult: formatMultiplier(lockedMult),
       subtitle: 'Средства зачислены на баланс',
@@ -2048,9 +2424,12 @@
         }
       }
 
-      if (!isTyping && (keyLower === 'enter' || code === 'Enter' || code === 'KeyE' || keyLower === 'e' || keyLower === 'у')) {
+      if (!isTyping && hasActiveStake && (keyLower === 'enter' || code === 'Enter' || code === 'KeyE' || keyLower === 'e' || keyLower === 'у')) {
         if (typeof event.preventDefault === 'function') event.preventDefault();
         cashOutRun();
+      } else if (!isTyping && !hasActiveStake && (code === 'Space' || event.key === ' ' || keyLower === 'enter' || code === 'Enter')) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        startBetRun();
       }
       return;
     }
@@ -2069,16 +2448,16 @@
   }
 
   /**
-   * Only allow REAL_INGAME_COIN_PICKUP to collect a rail object once it has physically
-   * reached Jake's pickup zone (zProgress >= 0.88 && zProgress <= 0.96) on Jake's active lane.
+   * Only allow REAL_INGAME_COIN_PICKUP to collect a tracked object once it has physically
+   * reached Jake's pickup zone (yNorm >= 0.62 && yNorm <= 0.80) on Jake's active lane.
    */
   function handleRealCoinPickup(nowMs = Date.now()) {
-    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving || !hasActiveStake) {
       return false;
     }
 
     const matchingIdx = activeCoinTokens.findIndex(
-      (item) => !item.resolved && item.zProgress >= 0.88 && item.zProgress <= 0.96 && item.lane === playerLane
+      (item) => !item.resolved && item.yNorm >= 0.62 && item.yNorm <= 0.80 && item.lane === playerLane
     );
 
     if (matchingIdx !== -1) {
@@ -2102,6 +2481,9 @@
         pausedTotalMs += pauseDelta;
         for (const token of activeCoinTokens) {
           token.lastMatchedMs += pauseDelta;
+          if (token.missingSinceMs > 0) {
+            token.missingSinceMs += pauseDelta;
+          }
         }
         pausedStartedAtMs = 0;
       }
@@ -2188,6 +2570,28 @@
 
     const { type, ts } = data;
 
+    if (type === 'UNITY_CENTER_WHITE_MODAL') {
+      centerWhiteModalActive = true;
+      if (currentPipelineState === STATES.STARTING_RUN) {
+        pendingRevealOnCenterClear = true;
+        setMaskState({ masked: true, runActive: false, status: 'STARTING' });
+      } else if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
+        setMaskState({ masked: true, runActive: false, status: STATUS_BY_STATE[currentPipelineState] || 'IDLE' });
+      }
+      return;
+    }
+
+    if (type === 'UNITY_CENTER_CLEAR') {
+      centerWhiteModalActive = false;
+      if (pendingRevealOnCenterClear && currentPipelineState === STATES.STARTING_RUN && backgroundSceneRunning) {
+        pendingRevealOnCenterClear = false;
+        backgroundSceneRunning = false;
+        clearStartFallbackTimer();
+        enterRunningUnmasked();
+      }
+      return;
+    }
+
     if (type === 'UNITY_PAUSED_OR_MODAL') {
       handleUnityPausedOrModal(ts || Date.now());
       return;
@@ -2227,6 +2631,12 @@
       slotState.lastRunTs = ts || Date.now();
       persistState();
       if (currentPipelineState === STATES.STARTING_RUN) {
+        if (data.centerClear === false || centerWhiteModalActive) {
+          pendingRevealOnCenterClear = true;
+          backgroundSceneRunning = true;
+          setMaskState({ masked: true, runActive: false, status: 'STARTING' });
+          return;
+        }
         clearStartFallbackTimer();
         backgroundSceneRunning = false;
         enterRunningUnmasked();
@@ -2241,17 +2651,49 @@
 
     if (type === 'RUN_CRASHED') {
       backgroundSceneRunning = false;
+      pendingRevealOnCenterClear = false;
       clearStartFallbackTimer();
       clearOverlayAndCoins();
       stopMultiplierLoop();
       slotState.lastCrashTs = ts || Date.now();
 
+      if (data.reason === 'center_white_modal') {
+        centerWhiteModalActive = true;
+      }
+
       if (currentPipelineState === STATES.STARTING_RUN) {
+        setMaskState({ masked: true, runActive: false, status: 'STARTING' });
         postToMain('WAITING_FOR_UNITY_START');
         return;
       }
 
+      const crashedWithStake = currentPipelineState === STATES.RUNNING_UNMASKED && hasActiveStake;
+      hasActiveStake = false;
       setBetArmedAttr(false);
+
+      if (currentPipelineState === STATES.RUNNING_UNMASKED && !crashedWithStake) {
+        clearBotTimers();
+        currentMultiplier = 1.0;
+        currentPipelineState = STATES.IDLE_MASKED;
+        setMaskState({ masked: true, runActive: false, status: 'IDLE' });
+        renderCurtain({
+          mode: 'idle',
+          badge: 'ГОТОВ К ЗАБЕГУ',
+          title: 'ЗАБЕГ ЗАВЕРШЁН — ГОТОВ К НОВОЙ СТАВКЕ',
+          payout: '',
+          mult: '',
+          subtitle: 'Нажмите SPACE или «СДЕЛАТЬ СТАВКУ» для нового старта',
+          buttonText: 'СДЕЛАТЬ СТАВКУ (СТАРТ)',
+          buttonDisabled: false
+        });
+        renderAllUI();
+        postToMain('MUTE_UNITY_AUDIO');
+        prepareNextUnityRun();
+        if (slotState.autoPlayEnabled) {
+          scheduleAutoPlayRestart(1200);
+        }
+        return;
+      }
 
       if (currentPipelineState === STATES.CASHED_OUT_MASKED || currentPipelineState === STATES.IDLE_MASKED) {
         setMaskState({ masked: true, runActive: false, status: STATUS_BY_STATE[currentPipelineState] });
@@ -2328,11 +2770,13 @@
   globalThis.__subwaySlotController = {
     STATES,
     RISK_CONFIG,
-    RAIL_TRAVEL_SECONDS,
+    SAMPLER_W,
+    SAMPLER_H,
     formatMoney,
     formatShortMultiplier,
     getState: () => currentPipelineState,
     getStatus: () => STATUS_BY_STATE[currentPipelineState] || 'IDLE',
+    hasActiveStake: () => hasActiveStake,
     getPlayerLane: () => playerLane,
     getSlotState: () => ({ ...slotState, history: [...slotState.history] }),
     getCurrentMultiplier: () => currentMultiplier,
@@ -2340,10 +2784,12 @@
     getRunBaseBalance: () => runBaseBalance,
     getActiveTrackItems: () => [...activeCoinTokens],
     getActiveCoinTokens: () => [...activeCoinTokens],
+    getTrackedCoins: () => [...activeCoinTokens],
     getLatestRadarScan: () => latestRadarScan,
     isMotionPaused: () => !unityWorldMoving,
-    computeRailProjection,
-    updateRailItems60Fps,
+    extractCoinBlobs160x90,
+    updateTrackedCoinsFromBlobs,
+    processCoinFrame160x90,
     lockCoinToken,
     syncCoinsWithRadar,
     collectCoinToken,

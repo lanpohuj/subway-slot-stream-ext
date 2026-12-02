@@ -96,6 +96,11 @@
 
   let isRunning = false;
   let waitingForUnityStart = false;
+  let backgroundRecoveryActive = false;
+  let cleanRecoveryPolls = 0;
+  let centerHasWhiteModal = false;
+  let pendingStartAfterWhiteClear = false;
+  let lastSkipDispatchMs = 0;
   let startUnityRunTimer = null;
   let startKeyupTimer = null;
   let motionPollingTimer = null;
@@ -108,20 +113,17 @@
   let lastCoinEmitMs = 0;
   let lastCanvasDownMs = 0;
 
+  window.__ssCenterWhiteModal = false;
+
   const SAMPLE_WIDTH = 96;
   const SAMPLE_HEIGHT = 54;
+  const MODAL_SCAN_INTERVAL_MS = 60;
+  const SKIP_INTERVAL_MS = 400;
 
   const RADAR_LANE_RATIOS = [
     { lane: 0, xMinRatio: 0.31, xMaxRatio: 0.415 },
     { lane: 1, xMinRatio: 0.45, xMaxRatio: 0.54 },
     { lane: 2, xMinRatio: 0.575, xMaxRatio: 0.68 }
-  ];
-
-  // 9 center sampling points (ratios) for white Save me! / Score sheet detection
-  const CENTER_9_POINT_RATIOS = [
-    [0.375, 0.344], [0.50, 0.344], [0.625, 0.344],
-    [0.375, 0.469], [0.50, 0.469], [0.625, 0.469],
-    [0.375, 0.594], [0.50, 0.594], [0.625, 0.594]
   ];
 
   function emitMainMessage(type, extra = {}) {
@@ -549,7 +551,7 @@
       startKeyupTimer = null;
       dispatchKeyEventToTargets('keyup', { ...spaceInit, allowSpaceRelease: true }, getGameCanvas() || canvas);
       window.__ssBlockUnitySpace = true;
-    }, 50);
+    }, 20);
   }
 
   function dispatchUnityKey({ key, code, keyCode }) {
@@ -577,7 +579,21 @@
   }
 
   function confirmUnityRunStarted(reason = 'poki_gameplay_start', nowMs = Date.now()) {
+    if (centerHasWhiteModal) {
+      pendingStartAfterWhiteClear = true;
+      isRunning = false;
+      window.__ssIsActuallyRunning = false;
+      window.__ssBlockUnitySpace = true;
+      setRootClasses({ runActive: false, maskMenus: true });
+      startMotionScanner(MODAL_SCAN_INTERVAL_MS);
+      emitMainMessage('UNITY_CENTER_WHITE_MODAL', { ts: nowMs, reason: 'confirm_blocked_by_white_modal' });
+      return;
+    }
+
     const alreadyActive = isRunning && window.__ssIsActuallyRunning;
+    pendingStartAfterWhiteClear = false;
+    backgroundRecoveryActive = false;
+    cleanRecoveryPolls = 0;
     isRunning = true;
     window.__ssIsActuallyRunning = true;
     window.__ssBlockUnitySpace = true;
@@ -585,7 +601,7 @@
 
     stopUnityStartPipeline();
     stopMotionScanner();
-    startMotionScanner(33);
+    startMotionScanner(MODAL_SCAN_INTERVAL_MS);
 
     const root = document.documentElement;
     const betArmedAttr =
@@ -597,7 +613,7 @@
     }
 
     if (!alreadyActive || betArmedAttr === 'true') {
-      emitMainMessage('RUN_STARTED', { ts: nowMs, reason });
+      emitMainMessage('RUN_STARTED', { ts: nowMs, reason, centerClear: true });
     }
   }
 
@@ -734,17 +750,31 @@
       return null;
     }
 
-    // 1. Check 9 center points for white Save me! / Score sheet
-    let whiteCenterPoints = 0;
-    for (const [rx, ry] of CENTER_9_POINT_RATIOS) {
-      const cx = Math.min(w - 1, Math.floor(w * rx));
-      const cy = Math.min(h - 1, Math.floor(h * ry));
-      const idx = (cy * w + cx) * 4;
-      if (rgbaData[idx] > 210 && rgbaData[idx + 1] > 210 && rgbaData[idx + 2] > 210) {
-        whiteCenterPoints += 1;
+    // 1. Strict Save me! / Score white-gray sheet check in center box x:38%..62%, y:28%..68%
+    const wasWhiteModal = centerHasWhiteModal;
+    const wasRunning = isRunning;
+    let centerSheetTotal = 0;
+    let whiteSheetPixels = 0;
+    const wsXMin = Math.floor(w * 0.38);
+    const wsXMax = Math.floor(w * 0.62);
+    const wsYMin = Math.floor(h * 0.28);
+    const wsYMax = Math.floor(h * 0.68);
+    for (let y = wsYMin; y <= wsYMax; y++) {
+      for (let x = wsXMin; x <= wsXMax; x++) {
+        const idx = (y * w + x) * 4;
+        const r = rgbaData[idx];
+        const g = rgbaData[idx + 1];
+        const b = rgbaData[idx + 2];
+        centerSheetTotal += 1;
+        if (r > 195 && g > 200 && b > 200 && Math.abs(r - b) < 25) {
+          whiteSheetPixels += 1;
+        }
       }
     }
-    const centerHasWhiteModal = whiteCenterPoints >= 2;
+    const whiteSheetRatio = centerSheetTotal > 0 ? whiteSheetPixels / centerSheetTotal : 0;
+    const detectedWhiteModal = whiteSheetRatio > 0.45;
+    centerHasWhiteModal = detectedWhiteModal;
+    window.__ssCenterWhiteModal = detectedWhiteModal;
 
     // 2. Measure full w x h frame pixel diff against previous snapshot
     const totalPixels = w * h;
@@ -790,10 +820,9 @@
     }
     const isFrozen = isRunning && hasPrev && frozenMs > 300;
 
-    // 3. Center modal check
+    // 3. Center blue Hoverboard modal check
     let centerTotal = 0;
     let blueDialogPixels = 0;
-    let whiteMenuPixels = 0;
     const cYMin = Math.floor(h * 0.25);
     const cYMax = Math.floor(h * 0.75);
     const cXMin = Math.floor(w * 0.34);
@@ -808,14 +837,12 @@
         centerTotal += 1;
         if (b > 180 && g > 130 && r < 90) {
           blueDialogPixels += 1;
-        } else if (r > 210 && g > 210 && b > 210) {
-          whiteMenuPixels += 1;
         }
       }
     }
 
     const isBlueHoverboardModal = centerTotal > 0 && blueDialogPixels / centerTotal >= 0.35;
-    const isWhiteMenuModal = centerHasWhiteModal || (centerTotal > 0 && whiteMenuPixels / centerTotal >= 0.42);
+    const isWhiteMenuModal = detectedWhiteModal;
     const modalVisible = isBlueHoverboardModal || isWhiteMenuModal;
     prevFrameCleanForMotion = !modalVisible;
 
@@ -823,7 +850,45 @@
       clickHoverboardClose();
     }
 
-    // Require two clean non-modal frames (~100ms apart) with > 3% pixel change before confirming motion start
+    if (detectedWhiteModal) {
+      cleanRecoveryPolls = 0;
+      window.__ssIsActuallyRunning = false;
+      window.__ssBlockUnitySpace = true;
+      setRootClasses({ runActive: false, maskMenus: true });
+      backgroundRecoveryActive = true;
+
+      if (wasRunning) {
+        isRunning = false;
+        frozenMs = 0;
+        emitMainMessage('RUN_CRASHED', { ts: nowMs, reason: 'center_white_modal' });
+      }
+      if (!wasWhiteModal) {
+        emitMainMessage('UNITY_CENTER_WHITE_MODAL', {
+          ts: nowMs,
+          whiteRatio: Number(whiteSheetRatio.toFixed(3))
+        });
+      }
+      if ((waitingForUnityStart || wasRunning || backgroundRecoveryActive) && nowMs - lastSkipDispatchMs >= SKIP_INTERVAL_MS) {
+        lastSkipDispatchMs = nowMs;
+        dispatchCanvasPointerClick(0.33, 0.27);
+        triggerUnityStartRun();
+      }
+    } else if (wasWhiteModal) {
+      cleanRecoveryPolls = 0;
+      emitMainMessage('UNITY_CENTER_CLEAR', { ts: nowMs });
+      if (pendingStartAfterWhiteClear) {
+        pendingStartAfterWhiteClear = false;
+        confirmUnityRunStarted('center_cleared_after_gameplay_start', nowMs);
+      }
+    } else if (backgroundRecoveryActive && !isRunning && !waitingForUnityStart) {
+      cleanRecoveryPolls += 1;
+      if (cleanRecoveryPolls >= 25) {
+        backgroundRecoveryActive = false;
+        cleanRecoveryPolls = 0;
+      }
+    }
+
+    // Require two clean non-modal frames with > 3% pixel change before confirming motion start
     const canvasMovingStart = hasPrev && wasPrevClean && diffRatio > 0.03 && !modalVisible;
     if (waitingForUnityStart && !isRunning && canvasMovingStart) {
       confirmUnityRunStarted('canvas_motion', nowMs);
@@ -836,7 +901,8 @@
         ts: nowMs,
         frozen: isFrozen,
         hoverboardModal: isBlueHoverboardModal,
-        menuModal: isWhiteMenuModal
+        menuModal: isWhiteMenuModal,
+        centerHasWhiteModal: detectedWhiteModal
       });
     } else if (isRunning) {
       window.__ssIsActuallyRunning = true;
@@ -985,7 +1051,7 @@
     }
   }
 
-  function startMotionScanner(intervalMs = isRunning ? 33 : 100) {
+  function startMotionScanner(intervalMs = MODAL_SCAN_INTERVAL_MS) {
     if (motionPollingTimer !== null) {
       return;
     }
@@ -995,7 +1061,7 @@
     frozenMs = 0;
     runMotionAndRadarScan();
     motionPollingTimer = setInterval(() => {
-      if (!isRunning && !waitingForUnityStart) {
+      if (!isRunning && !waitingForUnityStart && !centerHasWhiteModal && !backgroundRecoveryActive) {
         stopMotionScanner();
         return;
       }
@@ -1009,21 +1075,21 @@
       clearInterval(startUnityRunTimer);
       startUnityRunTimer = null;
     }
-    if (!isRunning) {
+    if (!isRunning && !centerHasWhiteModal && !backgroundRecoveryActive) {
       stopMotionScanner();
     }
   }
 
   /**
    * Synchronized start pipeline:
-   * Repeatedly sends Space + PLAY click (0.58, 0.84) every 550ms until EITHER
-   * PokiSDK.gameplayStart() OR checkCanvasMotion() (>3% diff over 100ms, no white Score sheet) confirms real movement.
+   * Repeatedly sends Space (20ms unlock) + PLAY click (0.58, 0.84) + SaveMe skip (0.33, 0.27) every 400ms
+   * until center white modal is clear AND Unity movement / PokiSDK.gameplayStart() confirms run start.
    */
   function startUnityStartPipeline() {
     waitingForUnityStart = true;
-    startMotionScanner();
+    startMotionScanner(MODAL_SCAN_INTERVAL_MS);
 
-    if (isRunning && window.__ssIsActuallyRunning) {
+    if (isRunning && window.__ssIsActuallyRunning && !centerHasWhiteModal) {
       confirmUnityRunStarted('already_running', Date.now());
       return;
     }
@@ -1033,19 +1099,20 @@
     }
 
     let attempts = 0;
+    lastSkipDispatchMs = Date.now();
     triggerUnityStartRun();
     startUnityRunTimer = setInterval(() => {
-      if (!waitingForUnityStart || (isRunning && window.__ssIsActuallyRunning)) {
+      if (!waitingForUnityStart || (isRunning && window.__ssIsActuallyRunning && !centerHasWhiteModal)) {
         stopUnityStartPipeline();
         return;
       }
       attempts += 1;
-      if (attempts >= 1) {
-        // Skip Save me! outside tap only after initial Space + PLAY attempt if still waiting
+      lastSkipDispatchMs = Date.now();
+      if (attempts >= 1 || centerHasWhiteModal) {
         dispatchCanvasPointerClick(0.33, 0.27);
       }
       triggerUnityStartRun();
-    }, 550);
+    }, SKIP_INTERVAL_MS);
   }
 
   function installConsoleAndUnityLoaderHooks() {
@@ -1111,12 +1178,14 @@
         return function hookedGameplayStop(...args) {
           const wasWaiting = waitingForUnityStart;
           isRunning = false;
+          pendingStartAfterWhiteClear = false;
+          backgroundRecoveryActive = true;
           window.__ssIsActuallyRunning = false;
           window.__ssBlockUnitySpace = true;
           stopUnityStartPipeline();
-          stopMotionScanner();
           setRootClasses({ runActive: false, maskMenus: true });
           emitMainMessage('RUN_CRASHED', { ts: Date.now(), reason: 'poki_gameplay_stop' });
+          startMotionScanner(MODAL_SCAN_INTERVAL_MS);
           if (wasWaiting) {
             startUnityStartPipeline();
           }
@@ -1223,7 +1292,10 @@
     } else if (data.action === 'WAITING_FOR_UNITY_START' || data.action === 'START_UNITY_RUN') {
       startUnityStartPipeline();
     } else if (data.action === 'STOP_UNITY_START_WAIT' || data.action === 'STOP_MENU_AUTOCLICK') {
+      backgroundRecoveryActive = false;
+      pendingStartAfterWhiteClear = false;
       stopUnityStartPipeline();
+      stopMotionScanner();
     } else if (data.action === 'TRIGGER_HOVERBOARD_CLOSE') {
       clickHoverboardClose();
     } else if (data.action === 'TRIGGER_UNITY_KEY') {
