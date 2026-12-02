@@ -15,6 +15,28 @@
   window.__ssBlockUnitySpace = true;
   window.__ssIsActuallyRunning = false;
 
+  function installWebGLPreservePatch() {
+    const CanvasCtor = typeof HTMLCanvasElement !== 'undefined' ? HTMLCanvasElement : window.HTMLCanvasElement;
+    const CanvasProto = CanvasCtor && CanvasCtor.prototype;
+    if (!CanvasProto || typeof CanvasProto.getContext !== 'function' || CanvasProto.getContext[WEBGL_ATTR_SYMBOL]) {
+      return;
+    }
+    const origGetContext = CanvasProto.getContext;
+    const wrappedGetContext = function (type, attrs, ...rest) {
+      if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+        attrs = Object.assign({}, attrs || {}, { preserveDrawingBuffer: true });
+      }
+      return origGetContext.call(this, type, attrs, ...rest);
+    };
+    wrappedGetContext[WEBGL_ATTR_SYMBOL] = true;
+    try {
+      CanvasProto.getContext = wrappedGetContext;
+    } catch (_) {
+      // Ignore
+    }
+  }
+  installWebGLPreservePatch();
+
   // Intercept Emscripten / Unity internal keyboard listeners at document_start
   if (typeof EventTarget !== 'undefined' && EventTarget.prototype && typeof EventTarget.prototype.addEventListener === 'function') {
     const origAddEventListener = EventTarget.prototype.addEventListener;
@@ -49,6 +71,28 @@
   const trackedGainNodes = new Set();
   const savedGainValues = new WeakMap();
   let audioMuted = false;
+  let hasUserAudioGesture = false;
+
+  const markUserGesture = () => {
+    hasUserAudioGesture = true;
+    if (!audioMuted) {
+      for (const ctx of trackedAudioContexts) {
+        if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          try {
+            Promise.resolve(ctx.resume()).catch(() => {});
+          } catch (_) {
+            // Ignore
+          }
+        }
+      }
+    }
+  };
+  markUserGesture.__ssAllowSpaceInUI = true;
+  for (const evtType of ['pointerdown', 'mousedown', 'keydown']) {
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener(evtType, markUserGesture, true);
+    }
+  }
 
   let isRunning = false;
   let waitingForUnityStart = false;
@@ -231,7 +275,7 @@
       }
     }
     for (const ctx of trackedAudioContexts) {
-      if (ctx && typeof ctx.suspend === 'function') {
+      if (ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
         try {
           Promise.resolve(ctx.suspend()).catch(() => {});
         } catch (_) {
@@ -250,12 +294,14 @@
         savedGainValues.delete(gainNode);
       }
     }
-    for (const ctx of trackedAudioContexts) {
-      if (ctx && typeof ctx.resume === 'function') {
-        try {
-          Promise.resolve(ctx.resume()).catch(() => {});
-        } catch (_) {
-          // Ignore
+    if (hasUserAudioGesture) {
+      for (const ctx of trackedAudioContexts) {
+        if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          try {
+            Promise.resolve(ctx.resume()).catch(() => {});
+          } catch (_) {
+            // Ignore
+          }
         }
       }
     }
@@ -308,7 +354,7 @@
             }
           }
 
-          if (audioMuted && ctx && typeof ctx.suspend === 'function') {
+          if (audioMuted && ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
             try {
               Promise.resolve(ctx.suspend()).catch(() => {});
             } catch (_) {
@@ -337,12 +383,14 @@
     const origStart = proto.start;
     const wrappedStart = function (...args) {
       try {
-        const dur = this && this.buffer ? Number(this.buffer.duration) : 0;
-        if (isRunning && window.__ssIsActuallyRunning && dur > 0.04 && dur < 0.65) {
-          const now = Date.now();
-          if (now - lastCoinEmitMs >= 450) {
-            lastCoinEmitMs = now;
-            emitMainMessage('REAL_INGAME_COIN_PICKUP', { ts: now, duration: dur });
+        if (this && this.context && this.context.state === 'running') {
+          const dur = this.buffer ? Number(this.buffer.duration) : 0;
+          if (isRunning && window.__ssIsActuallyRunning && dur > 0.04 && dur < 0.65) {
+            const now = Date.now();
+            if (now - lastCoinEmitMs >= 450) {
+              lastCoinEmitMs = now;
+              emitMainMessage('REAL_INGAME_COIN_PICKUP', { ts: now, duration: dur });
+            }
           }
         }
       } catch (_) {
@@ -353,32 +401,6 @@
     wrappedStart[AUDIO_PATCHED_SYMBOL] = true;
     try {
       proto.start = wrappedStart;
-    } catch (_) {
-      // Ignore
-    }
-  }
-
-  function installWebGLPreservePatch() {
-    const CanvasProto = window.HTMLCanvasElement && window.HTMLCanvasElement.prototype;
-    if (!CanvasProto || typeof CanvasProto.getContext !== 'function' || CanvasProto.getContext[WEBGL_ATTR_SYMBOL]) {
-      return;
-    }
-    const origGetContext = CanvasProto.getContext;
-    const wrappedGetContext = function (contextType, contextAttributes, ...rest) {
-      if (
-        typeof contextType === 'string' &&
-        (contextType === 'webgl' || contextType === 'webgl2' || contextType === 'experimental-webgl')
-      ) {
-        const mergedAttrs = Object.assign({}, contextAttributes || {}, {
-          preserveDrawingBuffer: true
-        });
-        return origGetContext.call(this, contextType, mergedAttrs, ...rest);
-      }
-      return origGetContext.call(this, contextType, contextAttributes, ...rest);
-    };
-    wrappedGetContext[WEBGL_ATTR_SYMBOL] = true;
-    try {
-      CanvasProto.getContext = wrappedGetContext;
     } catch (_) {
       // Ignore
     }

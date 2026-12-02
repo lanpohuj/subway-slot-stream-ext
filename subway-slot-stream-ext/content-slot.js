@@ -22,6 +22,11 @@
 
   const COIN_LOCK_MIN_MS = 1800;
   const COIN_LOCK_MAX_MS = 2500;
+  const RAIL_TRAVEL_SECONDS = 1.35;
+  const CAMERA_FOCAL = 18;
+  const P_MIN_PERSP = CAMERA_FOCAL / (CAMERA_FOCAL + 69);
+  const P_MAX_PERSP = CAMERA_FOCAL / (CAMERA_FOCAL + 4);
+  const P_JAKE_PERSP = CAMERA_FOCAL / (CAMERA_FOCAL + (1 - 0.90) * 65 + 4);
 
   const STATES = {
     IDLE_MASKED: 'IDLE_MASKED',
@@ -81,6 +86,7 @@
   let activeCanvasSparks = [];
   let nextCoinTokenId = 1;
   let nextCoinLockAtMs = 0;
+  let lastRailTickMs = 0;
   let nextExitSpawnAtMs = 0;
   let exitSpawnToggle = false;
 
@@ -406,8 +412,8 @@
 
   function formatShortMultiplier(val) {
     const num = Number(val);
-    if (!Number.isFinite(num)) return '1.2X';
-    return Number.isInteger(num) ? `${num}X` : `${Number(num.toFixed(1))}X`;
+    if (!Number.isFinite(num)) return 'x1.2';
+    return Number.isInteger(num) ? `x${num}` : `x${Number(num.toFixed(1))}`;
   }
 
   function triggerBalanceFlashAndCountUp(fromVal, toVal) {
@@ -557,7 +563,10 @@
     renderBottomDeck();
   }
 
-  function playCoinChime() {
+  function unlockSlotAudioOnGesture(event) {
+    if (event && event.isTrusted === false) {
+      return;
+    }
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
     if (typeof AudioCtor !== 'function') {
       return;
@@ -566,13 +575,23 @@
       if (!sfxContext) {
         sfxContext = new AudioCtor();
       }
-      if (typeof sfxContext.createOscillator !== 'function' || typeof sfxContext.createGain !== 'function') {
-        return;
-      }
-      if (sfxContext.state === 'suspended' && typeof sfxContext.resume === 'function') {
+      if (sfxContext && sfxContext.state === 'suspended' && typeof sfxContext.resume === 'function') {
         Promise.resolve(sfxContext.resume()).catch(() => {});
       }
+    } catch (_) {
+      // Ignore audio unlock errors
+    }
+  }
+  unlockSlotAudioOnGesture.__ssAllowSpaceInUI = true;
 
+  function playCoinChime() {
+    if (!sfxContext || sfxContext.state !== 'running') {
+      return;
+    }
+    if (typeof sfxContext.createOscillator !== 'function' || typeof sfxContext.createGain !== 'function') {
+      return;
+    }
+    try {
       const now = Number(sfxContext.currentTime) || 0;
       const osc = sfxContext.createOscillator();
       const gain = sfxContext.createGain();
@@ -691,10 +710,67 @@
     }
   }
 
-  function drawCoinMultiplierSprite(ctx, x, y, diameterPx, token) {
-    const r = Math.max(11, Math.min(26, diameterPx / 2));
-    const extrude = Math.max(3, Math.round(r * 0.22));
-    const val = Number(token.value) || 1.2;
+  function drawEllipseSafe(ctx, x, y, rx, ry, fillStyle, strokeStyle = null, lineWidth = 2) {
+    ctx.beginPath();
+    if (typeof ctx.ellipse === 'function') {
+      ctx.ellipse(x, y, Math.max(1, rx), Math.max(1, ry), 0, 0, Math.PI * 2);
+    } else if (typeof ctx.arc === 'function') {
+      ctx.arc(x, y, Math.max(1, (rx + ry) * 0.5), 0, Math.PI * 2);
+    }
+    if (fillStyle) {
+      ctx.fillStyle = fillStyle;
+      if (typeof ctx.fill === 'function') ctx.fill();
+    }
+    if (strokeStyle) {
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = lineWidth;
+      if (typeof ctx.stroke === 'function') ctx.stroke();
+    }
+  }
+
+  function computeRailProjection(item, width = 1280, height = 720) {
+    const zProg = Math.max(0, Number(item.zProgress) || 0);
+    const worldZ = (1 - zProg) * 65 + 4;
+    const perspective = CAMERA_FOCAL / (CAMERA_FOCAL + worldZ);
+    const pNorm = (perspective - P_MIN_PERSP) / (P_MAX_PERSP - P_MIN_PERSP);
+
+    const yHorizon = 0.35 * height;
+    const yCamera = 0.90 * height;
+    const groundY = yHorizon + (yCamera - yHorizon) * pNorm;
+
+    const laneSpreadRatio = 0.045 + 0.165 * pNorm;
+    const xNorm = 0.50 + ((Number(item.lane) || 0) - 1) * laneSpreadRatio;
+    const screenX = xNorm * width;
+
+    const scaleAtJake = perspective / P_JAKE_PERSP;
+    const hoverPx = (24 + (Number(item.roofOffset) || 0) * 135) * scaleAtJake;
+    const itemY = groundY - hoverPx;
+    const diameterPx = Math.max(18, Math.min(68, 56 * scaleAtJake));
+
+    return {
+      worldZ: Number(worldZ.toFixed(2)),
+      perspective: Number(perspective.toFixed(4)),
+      pNorm,
+      xNorm: Number(xNorm.toFixed(4)),
+      yNorm: Number((itemY / height).toFixed(4)),
+      screenX: Number(screenX.toFixed(1)),
+      groundY: Number(groundY.toFixed(1)),
+      itemY: Number(itemY.toFixed(1)),
+      diameterPx: Number(diameterPx.toFixed(1))
+    };
+  }
+
+  function drawRailMultiplier3D(ctx, proj, item, nowMs) {
+    const x = proj.screenX;
+    const y = proj.itemY;
+    const r = Math.max(9, Math.min(34, proj.diameterPx / 2));
+    const spinPhase = (nowMs / 1000) * 4 + (item.id || 1);
+    const spinSin = Math.sin(spinPhase);
+    const squashX = 0.72 + 0.28 * Math.abs(Math.cos(spinPhase));
+    const rx = Math.max(6, r * squashX);
+    const extrudeX = -spinSin * Math.max(3, r * 0.24);
+    const extrudeY = Math.max(2, r * 0.14);
+    const val = Number(item.value) || 1.2;
 
     let palette;
     if (val >= 5.0) {
@@ -702,7 +778,7 @@
         halo: 'rgba(225, 29, 72, 0.42)',
         edge: '#881337',
         rim: '#facc15',
-        innerRing: '#fb7185',
+        innerRing: '#fda4af',
         faceTop: '#fb7185',
         faceMid: '#e11d48',
         faceBot: '#be123c',
@@ -711,7 +787,7 @@
     } else if (val >= 2.0) {
       palette = {
         halo: 'rgba(56, 189, 248, 0.38)',
-        edge: '#0369a1',
+        edge: '#0c4a6e',
         rim: '#38bdf8',
         innerRing: '#fb923c',
         faceTop: '#38bdf8',
@@ -721,8 +797,8 @@
       };
     } else {
       palette = {
-        halo: 'rgba(250, 204, 21, 0.32)',
-        edge: '#b45309',
+        halo: 'rgba(250, 204, 21, 0.34)',
+        edge: '#92400e',
         rim: '#f59e0b',
         innerRing: '#fef08a',
         faceTop: '#fef08a',
@@ -734,24 +810,19 @@
 
     ctx.save();
 
-    // Soft ground shadow directly under coin
-    if (typeof ctx.ellipse === 'function') {
-      ctx.beginPath();
-      ctx.ellipse(x, y + r + extrude + 2, r * 0.85, Math.max(3, r * 0.28), 0, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
-      ctx.fill();
-    }
+    // Perspectivized oval shadow on track ties or train roof
+    drawEllipseSafe(ctx, x, proj.groundY, r * 0.96, Math.max(3, r * 0.30), 'rgba(0, 0, 0, 0.48)');
 
-    // Soft outer booster halo
-    drawCircle(ctx, x, y, r * 1.25, palette.halo);
+    // Soft glowing booster aura
+    drawCircle(ctx, x, y, r * 1.28, palette.halo);
 
-    // 3D bottom extruded thickness edge
-    drawCircle(ctx, x, y + extrude, r, palette.edge, '#091e3a', 2.2);
+    // 3D metallic edge thickness
+    drawEllipseSafe(ctx, x + extrudeX, y + extrudeY, rx, r, palette.edge, '#091e3a', 2.2);
 
-    // Front outer bezel
-    drawCircle(ctx, x, y, r, palette.rim, '#091e3a', 2.2);
+    // Front bezel rim
+    drawEllipseSafe(ctx, x, y, rx, r, palette.rim, '#091e3a', 2.2);
 
-    // Radiant coin face
+    // Radiant front face
     let faceFill = palette.faceMid;
     if (typeof ctx.createLinearGradient === 'function') {
       const grad = ctx.createLinearGradient(x, y - r, x, y + r);
@@ -760,20 +831,20 @@
       grad.addColorStop(1, palette.faceBot);
       faceFill = grad;
     }
-    drawCircle(ctx, x, y, r * 0.82, faceFill, palette.innerRing, Math.max(1.5, r * 0.1));
+    drawEllipseSafe(ctx, x, y, rx * 0.82, r * 0.82, faceFill, palette.innerRing, Math.max(1.4, r * 0.1));
 
-    // Cartoon top gloss crescent
-    drawCircle(ctx, x - r * 0.22, y - r * 0.25, r * 0.24, 'rgba(255, 255, 255, 0.52)');
+    // Cartoon top gloss highlight
+    drawEllipseSafe(ctx, x - rx * 0.22, y - r * 0.25, rx * 0.24, r * 0.24, 'rgba(255, 255, 255, 0.52)');
 
-    // Crisp centered multiplier text (stroke BEFORE fill so glyphs are bright & clean)
-    const label = token.label || formatShortMultiplier(val);
-    const fontSize = Math.max(9, Math.min(20, Math.round(r * 0.82)));
+    // Bold beveled lettering (strokeText BEFORE fillText so fill stays 100% pure)
+    const label = item.label || formatShortMultiplier(val);
+    const fontSize = Math.max(9, Math.min(24, Math.round(r * 0.86)));
     ctx.font = `900 ${fontSize}px "Titan One", "Lilita One", "Rubik", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = Math.max(2.5, r * 0.24);
+    ctx.lineWidth = Math.max(2.6, r * 0.24);
     ctx.strokeText(label, x, y + 1);
     ctx.fillStyle = palette.text;
     ctx.fillText(label, x, y + 1);
@@ -781,18 +852,23 @@
     ctx.restore();
   }
 
-  function drawCashBoosterSprite(ctx, x, y, diameterPx, nowMs) {
-    const r = Math.max(12, Math.min(26, diameterPx / 2));
-    const extrude = Math.max(3, Math.round(r * 0.22));
-    const pulse = 1 + 0.08 * Math.sin(nowMs / 160);
+  function drawRailMysteryChest3D(ctx, proj, item, nowMs) {
+    const x = proj.screenX;
+    const y = proj.itemY;
+    const r = Math.max(11, Math.min(34, proj.diameterPx / 2));
+    const pulse = 1 + 0.08 * Math.sin(nowMs / 150);
+    const wobble = 0.88 + 0.12 * Math.sin((nowMs / 1000) * 4 + (item.id || 1));
 
     ctx.save();
 
-    // Rotating glowing emerald/gold booster halo
-    drawCircle(ctx, x, y, r * 1.36 * pulse, 'rgba(74, 222, 128, 0.34)');
+    // Perspectivized shadow directly on rail
+    drawEllipseSafe(ctx, x, proj.groundY, r * 1.05, Math.max(3, r * 0.32), 'rgba(0, 0, 0, 0.50)');
+
+    // Rotating emerald/gold portal aura
+    drawCircle(ctx, x, y, r * 1.38 * pulse, 'rgba(74, 222, 128, 0.34)');
     ctx.save();
     ctx.translate(x, y);
-    ctx.rotate((nowMs / 550) % (Math.PI * 2));
+    ctx.rotate((nowMs / 500) % (Math.PI * 2));
     ctx.strokeStyle = '#fde047';
     ctx.lineWidth = 2;
     if (typeof ctx.setLineDash === 'function') {
@@ -801,30 +877,38 @@
     drawCircle(ctx, 0, 0, r * 1.24, null, '#fde047', 2);
     ctx.restore();
 
-    // 3D emerald booster disk
-    drawCircle(ctx, x, y + extrude, r, '#14532d', '#091e3a', 2.2);
-    drawCircle(ctx, x, y, r, '#fde047', '#091e3a', 2.2);
+    // 3D Mystery Box / Exit Portal chest silhouette
+    const boxW = r * 1.75 * wobble;
+    const boxH = r * 1.45;
+    const bx = x - boxW / 2;
+    const by = y - boxH / 2;
 
-    let shieldFill = '#16a34a';
-    if (typeof ctx.createLinearGradient === 'function') {
-      const grad = ctx.createLinearGradient(x, y - r, x, y + r);
-      grad.addColorStop(0, '#4ade80');
-      grad.addColorStop(0.55, '#16a34a');
-      grad.addColorStop(1, '#15803d');
-      shieldFill = grad;
+    if (typeof ctx.fillRect === 'function') {
+      ctx.fillStyle = '#14532d';
+      ctx.fillRect(bx + 3, by + 4, boxW, boxH);
+      ctx.fillStyle = '#16a34a';
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.fillStyle = '#fde047';
+      ctx.fillRect(bx - 2, by - Math.max(3, boxH * 0.16), boxW + 4, Math.max(6, boxH * 0.34));
+      if (typeof ctx.strokeRect === 'function') {
+        ctx.strokeStyle = '#091e3a';
+        ctx.lineWidth = Math.max(1.8, r * 0.12);
+        ctx.strokeRect(bx, by, boxW, boxH);
+      }
+    } else {
+      drawEllipseSafe(ctx, x, y, boxW * 0.5, boxH * 0.5, '#16a34a', '#091e3a', 2);
     }
-    drawCircle(ctx, x, y, r * 0.84, shieldFill, '#bbf7d0', 1.5);
 
-    const fontSize = Math.max(8, Math.min(14, Math.round(r * 0.56)));
+    const fontSize = Math.max(8, Math.min(15, Math.round(r * 0.52)));
     ctx.font = `900 ${fontSize}px "Titan One", "Lilita One", "Rubik", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = Math.max(2.2, r * 0.22);
-    ctx.strokeText('CASH', x, y + 1);
+    ctx.lineWidth = Math.max(2.4, r * 0.22);
+    ctx.strokeText('ЗАБРАТЬ', x, y + Math.max(2, boxH * 0.12));
     ctx.fillStyle = '#ffffff';
-    ctx.fillText('CASH', x, y + 1);
+    ctx.fillText('ЗАБРАТЬ', x, y + Math.max(2, boxH * 0.12));
 
     ctx.restore();
   }
@@ -843,15 +927,20 @@
       return false;
     }
 
-    for (const token of activeCoinTokens) {
-      if (token.resolved) continue;
-      const x = Number((token.xNorm * width).toFixed(1));
-      const y = Number((token.yNorm * height).toFixed(1));
-      const diameter = Math.max(22, Math.min(52, Number(token.diameterPx) || 34));
-      if (token.kind === 'cashout' || token.kind === 'exit') {
-        drawCashBoosterSprite(ctx, x, y, diameter, nowMs);
+    for (const item of activeCoinTokens) {
+      if (item.resolved && item.collected) continue;
+      if (item.zProgress > 1.15) continue;
+      const proj = computeRailProjection(item, width, height);
+      item.worldZ = proj.worldZ;
+      item.perspective = proj.perspective;
+      item.xNorm = proj.xNorm;
+      item.yNorm = proj.yNorm;
+      item.diameterPx = proj.diameterPx;
+
+      if (item.kind === 'cashout' || item.kind === 'exit') {
+        drawRailMysteryChest3D(ctx, proj, item, nowMs);
       } else {
-        drawCoinMultiplierSprite(ctx, x, y, diameter, token);
+        drawRailMultiplier3D(ctx, proj, item, nowMs);
       }
     }
 
@@ -880,7 +969,7 @@
         kind: exitSpawnToggle ? 'cashout' : 'exit',
         value: 0,
         tier: 'cashout',
-        label: 'CASH'
+        label: 'ЗАБРАТЬ'
       };
     }
     const rolled = rollMultiplierSpec();
@@ -892,17 +981,30 @@
     };
   }
 
-  function lockCoinToken(cluster, options = {}, nowMs = Date.now()) {
-    if (!cluster) return null;
+  function lockCoinToken(cluster = {}, options = {}, nowMs = Date.now()) {
     const spec =
       typeof options.value === 'number' || options.kind
         ? {
             kind: options.kind || 'multiplier',
             value: typeof options.value === 'number' ? options.value : 1.5,
             tier: (options.value || 1.5) >= 5 ? 'jackpot' : (options.value || 1.5) >= 2 ? 'rare' : 'common',
-            label: options.kind === 'cashout' || options.kind === 'exit' ? 'CASH' : formatShortMultiplier(options.value || 1.5)
+            label: options.kind === 'cashout' || options.kind === 'exit' ? 'ЗАБРАТЬ' : formatShortMultiplier(options.value || 1.5)
           }
         : rollLockedCoinSpec(nowMs);
+
+    const lane =
+      typeof options.lane === 'number'
+        ? options.lane
+        : typeof cluster.lane === 'number'
+          ? cluster.lane
+          : 1;
+    const roofOffset =
+      typeof options.roofOffset === 'number'
+        ? options.roofOffset
+        : cluster && typeof cluster.roofOffset === 'number'
+          ? cluster.roofOffset
+          : 0;
+    const zProgress = typeof options.zProgress === 'number' ? options.zProgress : 0.0;
 
     const token = {
       id: nextCoinTokenId++,
@@ -910,22 +1012,34 @@
       value: spec.value,
       tier: spec.tier,
       label: spec.label,
-      xNorm: Number(cluster.xNorm) || 0.5,
-      yNorm: Number(cluster.yNorm) || 0.35,
-      lane: typeof cluster.lane === 'number' ? cluster.lane : 1,
-      diameterPx: Math.max(22, Math.min(52, Number(cluster.diameterPx) || 26)),
+      lane,
+      roofOffset,
+      zProgress,
+      worldZ: (1 - zProgress) * 65 + 4,
+      perspective: CAMERA_FOCAL / (CAMERA_FOCAL + (1 - zProgress) * 65 + 4),
+      xNorm: typeof cluster.xNorm === 'number' ? cluster.xNorm : 0.5 + (lane - 1) * 0.045,
+      yNorm: typeof cluster.yNorm === 'number' ? cluster.yNorm : 0.35,
+      diameterPx: 20,
       spawnedAtMs: nowMs,
       lastMatchedMs: nowMs,
       resolved: false,
       collected: false,
       missed: false
     };
+    const proj = computeRailProjection(token, Number(window.innerWidth) || 1280, Number(window.innerHeight) || 720);
+    token.worldZ = proj.worldZ;
+    token.perspective = proj.perspective;
+    token.xNorm = proj.xNorm;
+    token.yNorm = proj.yNorm;
+    token.diameterPx = proj.diameterPx;
+
     activeCoinTokens.push(token);
     return token;
   }
 
   /**
-   * Immediately credit multiplier pickup reward (reward = bet * (X - 1)) in real time.
+   * Immediately credit profit on pickup (`+0.78 €` / `+3.12 €`, profit-only popup)
+   * and update Balance + Live Payout synchronously on the exact same millisecond.
    */
   function onMultiplierPickedUp(item, nowMs = Date.now()) {
     const val = Number(item && item.value) || 1.2;
@@ -945,13 +1059,15 @@
     const yPx = typeof item.yNorm === 'number' ? item.yNorm * screenH : screenH * 0.68;
     const xPx = (xPct / 100) * screenW;
 
+    renderWalletAndLiveMetrics();
+    renderBottomDeck();
     triggerBalanceFlashAndCountUp(prevBalance, slotState.balance);
     spawnSparkBurst();
     spawnCanvasSparks(xPx, yPx, val >= 2 ? '#4ade80' : '#fde047');
 
-    const shortLabel = formatShortMultiplier(val);
+    // Profit-only bright floating text above Jake (e.g. "+0.78 €" or "+3.12 €")
     const cls = val >= 2 ? 'ss-money-popup is-high' : 'ss-money-popup';
-    spawnPopupText(`${shortLabel}! +${formatMoney(reward)}`, cls, 850, xPct);
+    spawnPopupText(`+${formatMoney(reward)}`, cls, 850, xPct);
     playCoinChime();
   }
 
@@ -964,7 +1080,7 @@
     const screenH = Number(window.innerHeight) || 720;
     spawnSparkBurst();
     spawnCanvasSparks(screenW * 0.5, screenH * 0.68, '#4ade80');
-    spawnPopupText(`CASH! +${formatMoney(totalWin)}`, 'ss-cashout-banner', 1100);
+    spawnPopupText(`+${formatMoney(totalWin)}`, 'ss-cashout-banner', 1100);
     playCoinChime();
     return cashOutRun();
   }
@@ -989,99 +1105,103 @@
     return true;
   }
 
+  function spawnAnchoredRailItemFromScan(nowMs = Date.now()) {
+    const scan = latestRadarScan;
+    let lane = Math.floor(Math.random() * 3);
+    let roofOffset = 0;
+
+    if (scan) {
+      const clusters = Array.isArray(scan.coinClusters) ? scan.coinClusters : [];
+      const aheadCoin = clusters.find((c) => c.yNorm >= 0.22 && c.yNorm <= 0.58);
+      if (aheadCoin) {
+        lane = aheadCoin.lane;
+        const onRoof = aheadCoin.yNorm <= 0.34 && scan.obstacles && scan.obstacles[lane];
+        roofOffset = onRoof ? 0.28 : 0;
+      } else if (typeof scan.upperCoinLane === 'number' && scan.upperCoinLane >= 0) {
+        lane = scan.upperCoinLane;
+      } else if (typeof scan.coinLane === 'number' && scan.coinLane >= 0) {
+        lane = scan.coinLane;
+      } else if (scan.lanesOpen) {
+        const openLanes = [0, 1, 2].filter((l) => scan.lanesOpen[l]);
+        if (openLanes.length > 0) {
+          lane = openLanes[Math.floor(Math.random() * openLanes.length)];
+        }
+      }
+    }
+
+    return lockCoinToken({ lane, roofOffset }, { zProgress: 0.0, lane, roofOffset }, nowMs);
+  }
+
   /**
-   * Lock onto 1 real Unity coin cluster every 1.8 - 2.5s and follow its exact (xNorm, yNorm, diameterPx).
+   * 60 FPS persistent world-space rail physics (zProgress += dt / 1.35):
+   * Objects NEVER blink or vanish early while zProgress < 0.86!
+   * Pickups trigger strictly in [0.86, 0.96] on Jake's lane; misses ride smoothly to 1.15 before cleanup.
    */
+  function updateRailItems60Fps(nowMs = Date.now()) {
+    if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
+      return;
+    }
+
+    const dt = lastRailTickMs > 0 ? Math.min(0.1, Math.max(0, (nowMs - lastRailTickMs) / 1000)) : 0;
+    lastRailTickMs = nowMs;
+
+    if (activeCoinTokens.length === 0 && nowMs >= nextCoinLockAtMs) {
+      spawnAnchoredRailItemFromScan(nowMs);
+      nextCoinLockAtMs = nowMs + COIN_LOCK_MIN_MS + Math.floor(Math.random() * (COIN_LOCK_MAX_MS - COIN_LOCK_MIN_MS + 1));
+    }
+
+    const survivors = [];
+    for (const item of activeCoinTokens) {
+      if (dt > 0) {
+        item.zProgress = Number((item.zProgress + dt / RAIL_TRAVEL_SECONDS).toFixed(4));
+      }
+
+      if (!item.resolved && item.zProgress >= 0.86 && item.zProgress <= 0.96 && item.lane === playerLane) {
+        item.resolved = true;
+        item.collected = true;
+        if (item.kind === 'cashout' || item.kind === 'exit') {
+          activeCoinTokens = [];
+          triggerInGameCashout();
+          return;
+        }
+        onMultiplierPickedUp(item, nowMs);
+        continue;
+      }
+
+      if (!item.resolved && item.zProgress > 0.96) {
+        item.resolved = true;
+        item.missed = true;
+      }
+
+      if (item.zProgress > 1.15) {
+        continue;
+      }
+
+      survivors.push(item);
+    }
+
+    activeCoinTokens = survivors;
+    renderOverlayCanvas(nowMs);
+  }
+
   function syncCoinsWithRadar(coinClusters, nowMs = Date.now()) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
       return;
     }
-    const clusters = Array.isArray(coinClusters) ? coinClusters : [];
-    const usedIndices = new Set();
-    const nextTokens = [];
-
-    for (const token of activeCoinTokens) {
-      if (token.resolved) continue;
-
-      let bestIdx = -1;
-      let bestDist = Infinity;
-      for (let i = 0; i < clusters.length; i++) {
-        if (usedIndices.has(i)) continue;
-        const c = clusters[i];
-        const dx = Math.abs(c.xNorm - token.xNorm);
-        const dy = c.yNorm - token.yNorm;
-        if (dx <= 0.14 && dy >= -0.08 && dy <= 0.28) {
-          const dist = dx + Math.abs(dy);
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestIdx = i;
-          }
-        }
-      }
-
-      if (bestIdx !== -1) {
-        usedIndices.add(bestIdx);
-        const matched = clusters[bestIdx];
-        token.xNorm = matched.xNorm;
-        token.yNorm = matched.yNorm;
-        token.lane = matched.lane;
-        token.diameterPx = matched.diameterPx;
-        token.lastMatchedMs = nowMs;
-
-        if (token.lane === playerLane && (token.yNorm >= 0.64 || (token.diameterPx >= 42 && token.yNorm >= 0.60)) && token.yNorm <= 0.85) {
-          token.resolved = true;
-          token.collected = true;
-          if (token.kind === 'cashout' || token.kind === 'exit') {
-            activeCoinTokens = [];
-            triggerInGameCashout();
-            return;
-          }
-          onMultiplierPickedUp(token, nowMs);
-          continue;
-        }
-
-        if (token.yNorm > 0.83) {
-          token.resolved = true;
-          token.missed = true;
-          continue;
-        }
-
-        nextTokens.push(token);
-      } else {
-        // If Unity consumed this coin right at Jake's hitbox on Jake's active lane -> credit pickup!
-        if (token.lane === playerLane && token.yNorm >= 0.56 && token.yNorm <= 0.84) {
-          token.resolved = true;
-          token.collected = true;
-          if (token.kind === 'cashout' || token.kind === 'exit') {
-            activeCoinTokens = [];
-            triggerInGameCashout();
-            return;
-          }
-          onMultiplierPickedUp(token, nowMs);
-          continue;
-        }
-
-        if (nowMs - token.lastMatchedMs > 180) {
-          token.resolved = true;
-          token.missed = true;
-          continue;
-        }
-
-        nextTokens.push(token);
-      }
-    }
-
-    activeCoinTokens = nextTokens;
-
-    if (activeCoinTokens.length === 0 && nowMs >= nextCoinLockAtMs && clusters.length > 0) {
-      const candidates = clusters.filter((c) => c.yNorm >= 0.24 && c.yNorm <= 0.56);
-      const chosen = candidates.length > 0 ? candidates[0] : clusters.find((c) => c.yNorm < 0.60);
-      if (chosen) {
-        lockCoinToken(chosen, {}, nowMs);
+    // Never allow radar frames to prematurely delete or collect existing rail objects (zProgress < 0.86);
+    // only anchor the NEXT spawned item at zProgress=0.0 onto real coin lane/roof!
+    if (activeCoinTokens.length === 0 && nowMs >= nextCoinLockAtMs) {
+      if (Array.isArray(coinClusters) && coinClusters.length > 0) {
+        const aheadCoin = coinClusters.find((c) => c.yNorm >= 0.22 && c.yNorm <= 0.58) || coinClusters[0];
+        const onRoof = aheadCoin.yNorm <= 0.34 && latestRadarScan && latestRadarScan.obstacles && latestRadarScan.obstacles[aheadCoin.lane];
+        lockCoinToken(
+          { lane: aheadCoin.lane, roofOffset: onRoof ? 0.28 : 0 },
+          { zProgress: 0.0, lane: aheadCoin.lane, roofOffset: onRoof ? 0.28 : 0 },
+          nowMs
+        );
         nextCoinLockAtMs = nowMs + COIN_LOCK_MIN_MS + Math.floor(Math.random() * (COIN_LOCK_MAX_MS - COIN_LOCK_MIN_MS + 1));
       }
     }
-
     renderOverlayCanvas(nowMs);
   }
 
@@ -1101,7 +1221,7 @@
       return;
     }
     currentMultiplier = computeCurrentMultiplier(nowMs);
-    renderOverlayCanvas(nowMs);
+    updateRailItems60Fps(nowMs);
     if (currentPipelineState !== STATES.RUNNING_UNMASKED) {
       return;
     }
@@ -1745,6 +1865,7 @@
     pausedStartedAtMs = 0;
     pausedTotalMs = 0;
     runStartMs = Date.now();
+    lastRailTickMs = runStartMs;
     runBonusMultiplier = 0;
     runLiveCredited = 0;
     currentMultiplier = 1.0;
@@ -1948,8 +2069,8 @@
   }
 
   /**
-   * Handle real Unity coin pickup detected via AudioBufferSourceNode.prototype.start:
-   * Only collects a locked coin token currently in/near Jake's pickup path.
+   * Only allow REAL_INGAME_COIN_PICKUP to collect a rail object once it has physically
+   * reached Jake's pickup zone (zProgress >= 0.88 && zProgress <= 0.96) on Jake's active lane.
    */
   function handleRealCoinPickup(nowMs = Date.now()) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving) {
@@ -1957,14 +2078,11 @@
     }
 
     const matchingIdx = activeCoinTokens.findIndex(
-      (token) =>
-        !token.resolved &&
-        ((token.lane === playerLane && token.yNorm >= 0.45) || token.yNorm >= 0.56)
+      (item) => !item.resolved && item.zProgress >= 0.88 && item.zProgress <= 0.96 && item.lane === playerLane
     );
 
     if (matchingIdx !== -1) {
-      const matched = activeCoinTokens[matchingIdx];
-      return collectCoinToken(matched, nowMs);
+      return collectCoinToken(activeCoinTokens[matchingIdx], nowMs);
     }
 
     return false;
@@ -1978,6 +2096,7 @@
     latestRadarScan = scan;
     if (!unityWorldMoving && scan && scan.motionActive) {
       unityWorldMoving = true;
+      lastRailTickMs = nowMs;
       if (pausedStartedAtMs > 0) {
         const pauseDelta = Math.max(0, nowMs - pausedStartedAtMs);
         pausedTotalMs += pauseDelta;
@@ -2050,6 +2169,7 @@
     if (unityWorldMoving) {
       unityWorldMoving = false;
       pausedStartedAtMs = nowMs;
+      lastRailTickMs = 0;
     }
     setDisplaySafe(overlayCanvasEl, 'none');
     if (overlayCtx && overlayCanvasEl && typeof overlayCtx.clearRect === 'function') {
@@ -2189,6 +2309,11 @@
 
   handleGlobalKeyDown.__ssAllowSpaceInUI = true;
   window.addEventListener('keydown', handleGlobalKeyDown, true);
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pointerdown', unlockSlotAudioOnGesture, true);
+    window.addEventListener('mousedown', unlockSlotAudioOnGesture, true);
+    window.addEventListener('keydown', unlockSlotAudioOnGesture, true);
+  }
 
   setBetArmedAttr(false);
   ensureOverlayElements();
@@ -2203,6 +2328,7 @@
   globalThis.__subwaySlotController = {
     STATES,
     RISK_CONFIG,
+    RAIL_TRAVEL_SECONDS,
     formatMoney,
     formatShortMultiplier,
     getState: () => currentPipelineState,
@@ -2216,6 +2342,8 @@
     getActiveCoinTokens: () => [...activeCoinTokens],
     getLatestRadarScan: () => latestRadarScan,
     isMotionPaused: () => !unityWorldMoving,
+    computeRailProjection,
+    updateRailItems60Fps,
     lockCoinToken,
     syncCoinsWithRadar,
     collectCoinToken,

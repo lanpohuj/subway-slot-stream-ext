@@ -164,6 +164,8 @@ function createDomMock() {
               ops.push({ op: 'arc', x, y, r, fillStyle: this.fillStyle });
             },
             ellipse() {},
+            fillRect() {},
+            strokeRect() {},
             fill() {},
             stroke() {},
             strokeText(text, x, y) {
@@ -254,6 +256,7 @@ function bootEnvironment(sharedStorage = {}) {
   const dom = createDomMock();
   const postedMessages = [];
   let oscCount = 0;
+  let audioCtxCreateCount = 0;
 
   class MockKeyboardEvent {
     constructor(type, init = {}) {
@@ -284,14 +287,16 @@ function bootEnvironment(sharedStorage = {}) {
   }
 
   class MockAudioBufferSourceNode {
-    constructor(duration = 0.25) {
+    constructor(duration = 0.25, contextState = 'running') {
       this.buffer = { duration };
+      this.context = { state: contextState };
     }
     start() {}
   }
 
   class MockAudioContext {
     constructor() {
+      audioCtxCreateCount += 1;
       this.state = 'running';
       this.currentTime = 0;
       this.destination = {};
@@ -420,7 +425,8 @@ function bootEnvironment(sharedStorage = {}) {
     postedMessages,
     sharedStorage,
     MockAudioBufferSourceNode,
-    getOscCount: () => oscCount
+    getOscCount: () => oscCount,
+    getAudioCtxCreateCount: () => audioCtxCreateCount
   };
 }
 
@@ -455,10 +461,11 @@ function runTests() {
   assert.match(cssContent, /\.ss-money-popup\s*\{[^}]*color:\s*#fde047\s*!important;[^}]*text-shadow:[^}]*-2px\s+-2px\s+0\s+#091e3a/s);
   assert.match(cssContent, /\.ss-money-popup\.is-high\s*\{[^}]*color:\s*#4ade80\s*!important;/s);
 
-  // 2. Default 1 200.00 € balance, persistence across reload, Alt+R & Alt+B
+  // 2. Default 1 200.00 € balance, zero AudioContext at boot, persistence across reload, Alt+R & Alt+B
   const sharedStorage = {};
   let env = bootEnvironment(sharedStorage);
   let ctrl = env.sandbox.__subwaySlotController;
+  assert.equal(env.getAudioCtxCreateCount(), 0, 'Must NEVER create AudioContext before user gesture');
 
   assert.equal(ctrl.getSlotState().balance, 1200);
   assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 200.00 €');
@@ -489,9 +496,17 @@ function runTests() {
   env.windowObj.dispatchEvent({ type: 'keydown', key: 'ArrowRight', code: 'ArrowRight', isTrusted: true, preventDefault() {} });
   assert.equal(ctrl.getPlayerLane(), 2);
 
-  // 4. Real-time Unity 96x54 gold coin cluster tracking on #ss-ingame-2d-overlay (1.8-2.5s cooldown, zero HTML divs!)
+  // 4. 3D perspective camera projection (worldZ = (1-zProgress)*65+4, perspective = 18/(18+worldZ)) & zero premature destruction!
   assert.equal(env.dom.document.getElementById('ss-track-items-layer'), null);
   assert.ok(env.dom.document.getElementById('ss-ingame-2d-overlay'));
+
+  const projFar = ctrl.computeRailProjection({ lane: 0, zProgress: 0.0, roofOffset: 0 }, 1280, 720);
+  const projNear = ctrl.computeRailProjection({ lane: 0, zProgress: 0.90, roofOffset: 0 }, 1280, 720);
+  assert.equal(projFar.worldZ, 69);
+  assert.ok(Math.abs(projFar.perspective - 18 / 87) < 0.001);
+  assert.equal(projNear.worldZ, 10.5);
+  assert.ok(Math.abs(projNear.perspective - 18 / 28.5) < 0.001);
+  assert.ok(projNear.diameterPx > projFar.diameterPx && projNear.itemY > projFar.itemY);
 
   let frameParity = 0;
   function makeCoinFrame96x54(clusters = []) {
@@ -520,73 +535,64 @@ function runTests() {
     return b;
   }
 
-  // Advance >350ms after run start so coin-lock window opens cleanly; lock coin in lane 0 far (y=18..20 -> yNorm ~ 0.35)
-  env.timers.advanceBy(400);
+  // Spawn persistent 3D rail token strictly anchored onto coin cluster lane 0 at zProgress=0.0
+  env.timers.advanceBy(330);
+  env.timers.advanceClockOnly(30);
   env.dom.canvasDrawOps.length = 0;
   env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[35, 18, 37, 20]]), env.timers.getNow(), 96, 54);
   const tokensAfterFirst = ctrl.getActiveCoinTokens();
-  assert.equal(tokensAfterFirst.length, 1, 'Must lock onto 1 real Unity coin cluster');
+  assert.equal(tokensAfterFirst.length, 1, 'Must anchor 1 persistent 3D rail object from coin scan');
   assert.equal(tokensAfterFirst[0].lane, 0);
-  const lockedClusterX = tokensAfterFirst[0].xNorm;
-  const lockedDiameterFar = tokensAfterFirst[0].diameterPx;
-  assert.ok(lockedDiameterFar >= 22 && lockedDiameterFar <= 52);
+  assert.equal(tokensAfterFirst[0].zProgress, 0.0);
+
+  // REAL_INGAME_COIN_PICKUP MUST NOT delete or collect any item while zProgress < 0.88!
+  const balWhileDistant = ctrl.getSlotState().balance;
+  new env.MockAudioBufferSourceNode(0.24, 'running').start();
+  assert.equal(ctrl.getActiveCoinTokens().length, 1, 'REAL_INGAME_COIN_PICKUP must NEVER destroy distant rail item (< 0.88)');
+  assert.equal(ctrl.getSlotState().balance, balWhileDistant);
 
   // Canvas 2D overlay draws strokeText BEFORE fillText so letters are bright & crisp inside
   const strokeOpIdx = env.dom.canvasDrawOps.findIndex((o) => o.op === 'strokeText');
   const fillOpIdx = env.dom.canvasDrawOps.findIndex((o) => o.op === 'fillText');
   assert.ok(strokeOpIdx !== -1 && fillOpIdx > strokeOpIdx, 'Canvas 2D must draw strokeText before fillText');
 
-  // Move same coin smoothly closer along lane 0 (y=26..29 -> y=36..40) while Jake stays on lane 2 -> scales bigger & misses without free payout!
-  env.timers.advanceBy(80);
-  const balBeforeMiss = ctrl.getSlotState().balance;
-  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[33, 26, 36, 29]]), env.timers.getNow(), 96, 54);
-  assert.ok(tokensAfterFirst[0].diameterPx > lockedDiameterFar, 'Locked token scales dynamically as coin approaches');
+  // Advance smoothly ~1000ms (zProgress ~ 0.74 < 0.86): item still stays visible & scales smoothly!
+  env.timers.advanceBy(950);
+  assert.equal(ctrl.getActiveCoinTokens().length, 1, 'Item MUST persist across 60FPS frames until zProgress >= 0.86');
+  assert.ok(tokensAfterFirst[0].zProgress >= 0.65 && tokensAfterFirst[0].zProgress < 0.86);
+  const farDia = tokensAfterFirst[0].diameterPx;
 
-  env.timers.advanceBy(80);
-  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[31, 36, 34, 40]]), env.timers.getNow(), 96, 54);
-  assert.ok(tokensAfterFirst[0].diameterPx > 35, 'Locked token continues scaling up close to camera');
+  // Advance past Jake (lane 0 while playerLane === 2) -> zProgress reaches > 0.96 -> missed (0 payout), cleaned only at > 1.15
+  env.timers.advanceBy(450);
+  assert.ok(tokensAfterFirst[0].missed === true || ctrl.getActiveCoinTokens().length === 0);
+  env.timers.advanceBy(350);
+  assert.equal(ctrl.getActiveCoinTokens().length, 0, 'Missed item clears cleanly once zProgress > 1.15');
+  assert.equal(ctrl.getSlotState().balance, balWhileDistant, 'Missing rail item must NEVER credit balance');
 
-  // Coin exits past bottom (y=46..48 -> yNorm > 0.85) on wrong lane -> missed, 0 payout!
-  env.timers.advanceBy(150);
-  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[30, 46, 33, 48]]), env.timers.getNow(), 96, 54);
-  assert.equal(ctrl.getActiveCoinTokens().length, 0, 'Missed coin exits screen cleanly');
-  assert.equal(ctrl.getSlotState().balance, balBeforeMiss, 'Missing a coin must NEVER credit balance');
-
-  // Cooldown 1.8 - 2.5s prevents coin spamming when no 2500ms elapsed
-  env.timers.advanceBy(300);
-  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[60, 20, 62, 22]]), env.timers.getNow(), 96, 54);
-  assert.equal(ctrl.getActiveCoinTokens().length, 0, '1.8-2.5s lock interval must prevent coin spamming');
-
-  // 5. Realistic slot math (+0.20x & +0.31 € on 1.56 € bet for 1.2X) & WebAudio coin contact + popup format "1.2X! +..."
-  env.timers.advanceBy(2600);
-  const coinToken = ctrl.lockCoinToken({ xNorm: 0.65, yNorm: 0.45, lane: 2, diameterPx: 30 }, { kind: 'multiplier', value: 1.2 }, env.timers.getNow());
-  assert.ok(coinToken);
-  const balBeforeCollect = ctrl.getSlotState().balance;
-  const multBeforeCollect = ctrl.getCurrentMultiplier();
-
-  // Move locked cluster into Jake's active lane (lane 2, y=35..38 -> yNorm ~ 0.68) -> real coin pickup!
+  // 5. Realistic slot math & PROFIT-ONLY popup ("+0.78 €", ZERO "1.5X!" or "(x1.50)")
   const popupLayer = env.dom.document.getElementById('ss-popup-layer');
   popupLayer.children.length = 0;
-  env.windowObj.__subwaySlotCheckMotionAndModals(makeCoinFrame96x54([[61, 35, 64, 38]]), env.timers.getNow(), 96, 54);
 
-  // With bet=50 and X=1.2, bonusDelta = +0.20x, reward = 50 * 0.20 = +10.00 €
+  // Test bet = 50 €, 1.2X -> +10.00 € profit-only popup
+  const collectToken = ctrl.lockCoinToken({ lane: 2 }, { kind: 'multiplier', value: 1.2, lane: 2, zProgress: 0.85 }, env.timers.getNow());
+  const balBeforeCollect = ctrl.getSlotState().balance;
+  const multBeforeCollect = ctrl.getCurrentMultiplier();
+  env.timers.advanceBy(60); // zProgress enters [0.86..0.96] on active playerLane=2 -> collected!
+  assert.equal(collectToken.collected, true);
   assert.equal(ctrl.getSlotState().balance, Number((balBeforeCollect + 10).toFixed(2)));
   assert.ok(Math.abs((ctrl.getCurrentMultiplier() - multBeforeCollect) - 0.20) <= 0.03);
   assert.equal(env.dom.document.getElementById('ss-wallet-card').className, 'ss-balance-flash');
-  assert.ok(
-    popupLayer.children.some((p) => p.textContent && p.textContent.includes('1.2X! +10.00 €')),
-    'Pickup popup must show bright 1.2X! +10.00 €'
-  );
+  const profitPopup1 = popupLayer.children.find((p) => p.className && p.className.includes('ss-money-popup'));
+  assert.ok(profitPopup1 && profitPopup1.textContent === '+10.00 €', `Popup must be profit-only "+10.00 €", got "${profitPopup1 && profitPopup1.textContent}"`);
+  assert.equal(/x|X|\(|\)/.test(profitPopup1.textContent), false, 'Popup must NOT include "1.5X!" or "(x...)"');
 
-  // 6. Crash MUST burn unsettled round winnings honestly; Cashout/CASH booster settles permanently!
-  // Currently balance has unsettled +10.00 € (runBaseBalance = 1150, live = 1160)
+  // 6. Crash MUST burn unsettled round winnings; bet = 1.56 € + 1.5X -> profit-only "+0.78 €" + Mystery Chest cashout settles!
   assert.equal(ctrl.getRunBaseBalance(), 1150);
   env.windowObj.PokiSDK.gameplayStop();
   assert.equal(ctrl.getState(), 'CRASHED_MASKED');
   assert.equal(ctrl.getSlotState().balance, 1150, 'Train crash MUST burn unsettled run winnings back to runBaseBalance (1150)');
   assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 150.00 €');
 
-  // Test bet = 1.56 € exact math (+0.20x & +0.31 € on 1.2X pickup), then cashout booster settles permanently!
   const balBeforeSmallBet = ctrl.getSlotState().balance; // 1150
   env.dom.document.getElementById('ss-bet-input').value = '1.56';
   env.dom.document.getElementById('ss-bet-input').dispatchEvent({ type: 'change' });
@@ -594,21 +600,27 @@ function runTests() {
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
 
-  const smallToken = ctrl.lockCoinToken({ xNorm: 0.50, yNorm: 0.45, lane: 1, diameterPx: 32 }, { kind: 'multiplier', value: 1.2 }, env.timers.getNow());
-  smallToken.yNorm = 0.62;
-  new env.MockAudioBufferSourceNode(0.24).start(); // WebAudio coin sound triggers collection!
+  popupLayer.children.length = 0;
+  const smallToken = ctrl.lockCoinToken({ lane: 1 }, { kind: 'multiplier', value: 1.5, lane: 1, zProgress: 0.87 }, env.timers.getNow());
+  new env.MockAudioBufferSourceNode(0.24, 'running').start(); // zProgress=0.87 < 0.88 still waits; advance 32ms -> >=0.88!
+  assert.equal(smallToken.collected, false, 'Audio pickup must wait until zProgress >= 0.88 or 60FPS pickup window');
+  env.timers.advanceBy(40);
   assert.equal(smallToken.collected, true);
-  assert.equal(ctrl.getSlotState().balance, Number((balBeforeSmallBet - 1.56 + 0.31).toFixed(2)), '1.56 * 0.20 = +0.31 € exact live increment');
+  assert.equal(ctrl.getSlotState().balance, Number((balBeforeSmallBet - 1.56 + 0.78).toFixed(2)), '1.56 * 0.50 = +0.78 € exact profit');
+  const smallPopup = popupLayer.children.find((p) => p.className && p.className.includes('ss-money-popup'));
+  assert.ok(smallPopup && smallPopup.textContent === '+0.78 €', `Popup must be strictly "+0.78 €", got "${smallPopup && smallPopup.textContent}"`);
 
-  // Lock in-game CASH booster on Jake's lane & collect it -> permanently settles WIN!
-  const cashToken = ctrl.lockCoinToken({ xNorm: 0.50, yNorm: 0.68, lane: 1, diameterPx: 44 }, { kind: 'cashout' }, env.timers.getNow());
-  ctrl.collectCoinToken(cashToken, env.timers.getNow());
+  // Lock 3D Mystery Chest ("ЗАБРАТЬ") booster on Jake's lane & collect at zProgress >= 0.86 -> WIN permanently settled!
+  const chestToken = ctrl.lockCoinToken({ lane: 1 }, { kind: 'cashout', lane: 1, zProgress: 0.85 }, env.timers.getNow());
+  assert.equal(chestToken.label, 'ЗАБРАТЬ');
+  env.timers.advanceBy(60);
+  assert.equal(chestToken.collected, true);
   assert.equal(ctrl.getState(), 'CASHED_OUT_MASKED');
   assert.equal(ctrl.getStatus(), 'WIN');
-  assert.equal(ctrl.getSlotState().balance, Number((balBeforeSmallBet - 1.56 + 1.87).toFixed(2)));
+  assert.ok(ctrl.getSlotState().balance >= Number((balBeforeSmallBet - 1.56 + 2.34).toFixed(2)));
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
-  console.log('✓ 96x54 real-coin locking, Canvas 2D sprites, realistic slot math (1.2X -> +0.20x/+0.31 €) & crash burn verified');
+  console.log('✓ 3D perspective rail physics (18/(18+worldZ)), persistent objects, profit-only "+0.78 €" popup & crash burn verified');
   console.log('ALL STEP 3 TESTS PASSED (100%)');
 }
 

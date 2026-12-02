@@ -156,6 +156,8 @@ function createDomMock() {
             beginPath() {},
             arc() {},
             ellipse() {},
+            fillRect() {},
+            strokeRect() {},
             fill() {},
             stroke() {},
             fillText() {},
@@ -427,10 +429,10 @@ function runTests() {
   assert.equal(overlayCanvas.style.display, 'block');
   assert.equal(env.windowObj.__ssBlockUnitySpace, true);
 
-  // Realistic +0.02x/sec time rate -> after 2000ms without pickups, multiplier is ~1.04x (NOT 50x!)
-  env.timers.advanceBy(2000);
+  // Realistic +0.02x/sec time rate -> after 1000ms before first rail arrival, multiplier is strictly 1.02x!
+  env.timers.advanceBy(1000);
   const multBeforePause = controller.getCurrentMultiplier();
-  assert.ok(multBeforePause >= 1.03 && multBeforePause <= 1.06, `Expected realistic ~1.04x after 2s, got ${multBeforePause}`);
+  assert.equal(multBeforePause, 1.02, `Expected exact +0.02x/s baseline (1.02x after 1s), got ${multBeforePause}`);
 
   // Simulate >300ms frozen canvas -> overlay hides & multiplier freezes!
   const frozenBuf = new Uint8Array(64 * 64 * 4);

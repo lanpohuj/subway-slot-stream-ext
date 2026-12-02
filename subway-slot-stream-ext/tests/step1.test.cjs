@@ -173,11 +173,19 @@ function createBrowserSandbox() {
   };
 
   class MockAudioBufferSourceNode {
-    constructor(duration = 0.25) {
+    constructor(duration = 0.25, contextState = 'running') {
       this.buffer = { duration };
+      this.context = { state: contextState };
     }
     start() {}
   }
+
+  let capturedWebglAttrs = null;
+  class MockHTMLCanvasElement {}
+  MockHTMLCanvasElement.prototype.getContext = function (type, attrs) {
+    capturedWebglAttrs = { type, attrs };
+    return {};
+  };
 
   const canvas = Object.assign(new MockEventTarget(), {
     tagName: 'CANVAS',
@@ -312,6 +320,7 @@ function createBrowserSandbox() {
   const sandbox = {
     window: windowObj,
     document,
+    HTMLCanvasElement: MockHTMLCanvasElement,
     EventTarget: MockEventTarget,
     AudioBufferSourceNode: MockAudioBufferSourceNode,
     KeyboardEvent: MockKeyboardEvent,
@@ -349,6 +358,7 @@ function createBrowserSandbox() {
     postedMessages,
     lsMap,
     getDrawImageCalls: () => drawImageCalls,
+    getCapturedWebglAttrs: () => capturedWebglAttrs,
     MockAudioBufferSourceNode,
     MockMouseEvent
   };
@@ -555,6 +565,29 @@ async function runTests() {
   assert.ok(coinScan.coinClusters[0].diameterPx >= 22 && coinScan.coinClusters[0].diameterPx < coinScan.coinClusters[1].diameterPx);
   assert.ok(coinScan.coinClusters[1].diameterPx <= 52);
   console.log('✓ 96x54 real-time coin cluster extraction & depth scaling (22..52px) verified');
+
+  // 7. Verify HTMLCanvasElement.prototype.getContext preserveDrawingBuffer:true & AudioBufferSourceNode suspended guard
+  const testCanvasInstance = new env.sandbox.HTMLCanvasElement();
+  testCanvasInstance.getContext('webgl2', { alpha: false });
+  assert.equal(env.getCapturedWebglAttrs().type, 'webgl2');
+  assert.equal(env.getCapturedWebglAttrs().attrs.preserveDrawingBuffer, true, 'WebGL must patch preserveDrawingBuffer: true');
+
+  env.windowObj.PokiSDK.gameplayStart();
+  env.postedMessages.length = 0;
+  new env.MockAudioBufferSourceNode(0.24, 'suspended').start();
+  assert.equal(
+    env.postedMessages.some((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP'),
+    false,
+    'Suspended AudioContext must NEVER emit coin pickup or trigger autoplay error'
+  );
+  new env.MockAudioBufferSourceNode(0.24, 'running').start();
+  assert.equal(
+    env.postedMessages.some((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP'),
+    true,
+    'Running AudioContext must emit coin pickup cleanly'
+  );
+  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
+  console.log('✓ WebGL preserveDrawingBuffer:true & AudioContext autoplay guard verified');
   console.log('ALL STEP 1 TESTS PASSED (100%)');
 }
 
