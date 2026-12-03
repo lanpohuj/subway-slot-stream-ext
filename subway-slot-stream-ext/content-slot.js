@@ -25,6 +25,10 @@
   const MAX_TRACKED_COINS = 2;
   const COIN_LOCK_MIN_MS = 1400;
   const COIN_LOCK_MAX_MS = 2000;
+  const GRACE_PERIOD_MS = 350;
+  const STATIC_CHECK_AGE_MS = 200;
+  const EXIT_SPAWN_MIN_MS = 7000;
+  const EXIT_SPAWN_MAX_MS = 10000;
 
   const STATES = {
     IDLE_MASKED: 'IDLE_MASKED',
@@ -410,8 +414,8 @@
     if (currentPipelineState !== STATES.RUNNING_UNMASKED || !hasActiveStake) {
       return 0;
     }
-    const timeMult = computeTimeMultiplier(nowMs);
-    return Number((activeBet * timeMult + runLiveCredited).toFixed(2));
+    const timePart = Number((activeBet * computeTimeMultiplier(nowMs)).toFixed(2));
+    return Number((timePart + runLiveCredited).toFixed(2));
   }
 
   function formatShortMultiplier(val) {
@@ -654,18 +658,20 @@
 
   function spawnCanvasSparks(xPx, yPx, colorHex = '#fde047') {
     const now = Date.now();
-    for (let i = 0; i < 12; i++) {
-      const angle = (Math.PI * 2 * i) / 12 + (Math.random() - 0.5) * 0.25;
-      const speed = 2.2 + Math.random() * 2.6;
+    const sparkCount = 12;
+    for (let i = 0; i < sparkCount; i++) {
+      const angle = (Math.PI * 2 * i) / sparkCount + (Math.random() - 0.5) * 0.22;
+      const speed = 2.4 + Math.random() * 2.8;
       activeCanvasSparks.push({
         x: xPx,
         y: yPx,
         vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed - 1.2,
-        size: 3 + Math.random() * 3.5,
-        color: i % 2 === 0 ? colorHex : '#ffffff',
+        vy: Math.sin(angle) * speed - 1.4,
+        size: 5 + Math.random() * 4.5,
+        rot: (Math.PI * 2 * i) / sparkCount,
+        color: i % 3 === 0 ? '#ffffff' : i % 2 === 0 ? colorHex : '#fbbf24',
         bornAtMs: now,
-        ttlMs: 420
+        ttlMs: 480
       });
     }
   }
@@ -759,15 +765,16 @@
     }
   }
 
-  function traceRoundedStarPolygon(ctx, cx, cy, outerR, innerR, points = 8) {
+  function traceRoundedStarPolygon(ctx, cx, cy, outerRx, innerRx, outerRy = outerRx, innerRy = innerRx, points = 8) {
     ctx.beginPath();
     if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function') {
       const totalVerts = points * 2;
       for (let i = 0; i < totalVerts; i++) {
         const angle = -Math.PI / 2 + (i * Math.PI) / points;
-        const rad = i % 2 === 0 ? outerR : innerR;
-        const px = cx + Math.cos(angle) * rad;
-        const py = cy + Math.sin(angle) * rad;
+        const rx = i % 2 === 0 ? outerRx : innerRx;
+        const ry = i % 2 === 0 ? outerRy : innerRy;
+        const px = cx + Math.cos(angle) * rx;
+        const py = cy + Math.sin(angle) * ry;
         if (i === 0) {
           ctx.moveTo(px, py);
         } else {
@@ -777,16 +784,37 @@
       if (typeof ctx.closePath === 'function') {
         ctx.closePath();
       }
+    } else if (typeof ctx.ellipse === 'function') {
+      ctx.ellipse(cx, cy, Math.max(1, outerRx), Math.max(1, outerRy), 0, 0, Math.PI * 2);
     } else if (typeof ctx.arc === 'function') {
-      ctx.arc(cx, cy, Math.max(1, outerR), 0, Math.PI * 2);
+      ctx.arc(cx, cy, Math.max(1, (outerRx + outerRy) * 0.5), 0, Math.PI * 2);
     }
   }
 
+  function drawStarSpark(ctx, cx, cy, outerR, rotRad, fillStyle) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(rotRad);
+    traceRoundedStarPolygon(ctx, 0, 0, Math.max(2, outerR), Math.max(1, outerR * 0.42), Math.max(2, outerR), Math.max(1, outerR * 0.42), 5);
+    ctx.fillStyle = fillStyle;
+    if (typeof ctx.fill === 'function') ctx.fill();
+    ctx.strokeStyle = '#091e3a';
+    ctx.lineWidth = 1.4;
+    if (typeof ctx.stroke === 'function') ctx.stroke();
+    ctx.restore();
+  }
+
   function drawRailMultiplier3D(ctx, screenX, screenY, item, nowMs) {
-    const baseR = Number(item.renderRadius) || 28;
-    const pulse = 1 + 0.04 * Math.sin(nowMs / 180 + (item.id || 1));
-    const r = Math.max(26, Math.min(43, baseR)) * pulse;
-    const bobY = Math.sin(nowMs / 170 + (item.id || 1)) * 2.4;
+    const baseR = Number(item.renderRadius) || 30;
+    const spinPhase =
+      typeof item.spinPhase === 'number'
+        ? item.spinPhase
+        : (nowMs / 1000) * 4.2 + (item.id || 1);
+    const flip = Math.max(0.45, Math.abs(Math.cos(spinPhase * 0.7)));
+    const depthShiftX = Math.sin(spinPhase) * Math.max(4, baseR * 0.22);
+    const bobY = Math.sin(spinPhase * 1.3) * 4;
+    const r = Math.max(29, Math.min(46, baseR));
+    const rx = r * flip;
     const x = screenX;
     const y = screenY + bobY;
     const val = Number(item.value) || 1.2;
@@ -794,8 +822,10 @@
     let palette;
     if (val >= 5.0) {
       palette = {
-        halo: 'rgba(244, 63, 94, 0.45)',
+        haloInner: 'rgba(244, 63, 94, 0.58)',
+        haloOuter: 'rgba(244, 63, 94, 0)',
         edge: '#881337',
+        rim: '#facc15',
         faceTop: '#fb7185',
         faceMid: '#e11d48',
         faceBot: '#9f1239',
@@ -803,20 +833,24 @@
       };
     } else if (val >= 2.0) {
       palette = {
-        halo: 'rgba(56, 189, 248, 0.45)',
+        haloInner: 'rgba(56, 189, 248, 0.56)',
+        haloOuter: 'rgba(56, 189, 248, 0)',
         edge: '#075985',
-        faceTop: '#38bdf8',
+        rim: '#38bdf8',
+        faceTop: '#7dd3fc',
         faceMid: '#0284c7',
         faceBot: '#0369a1',
-        text: '#fde047'
+        text: '#ffffff'
       };
     } else {
       palette = {
-        halo: 'rgba(250, 204, 21, 0.48)',
+        haloInner: 'rgba(250, 204, 21, 0.58)',
+        haloOuter: 'rgba(250, 204, 21, 0)',
         edge: '#92400e',
-        faceTop: '#fef08a',
+        rim: '#fbbf24',
+        faceTop: '#fef9c3',
         faceMid: '#facc15',
-        faceBot: '#ea580c',
+        faceBot: '#d97706',
         text: '#ffffff'
       };
     }
@@ -824,124 +858,172 @@
     ctx.save();
     ctx.lineJoin = 'round';
 
-    // 1. Perspective dark oval shadow on the rail below coin
-    drawEllipseSafe(ctx, x, screenY + r * 0.96, r * 0.92, Math.max(4, r * 0.28), 'rgba(0, 0, 0, 0.48)');
+    // 1. Contact shadow directly on the rail or train roof below the spinning icon
+    drawEllipseSafe(ctx, x, y + r * 1.15 - bobY * 0.35, r * 0.85, Math.max(4, r * 0.28), 'rgba(0, 0, 0, 0.5)');
 
-    // 2. Glowing booster halo
-    drawCircle(ctx, x, y, r * 1.24, palette.halo);
-
-    // 3. 3D depth extrusion shifted +6px down
-    traceRoundedStarPolygon(ctx, x, y + 6, r, r * 0.80, 8);
-    ctx.fillStyle = palette.edge;
-    if (typeof ctx.fill === 'function') ctx.fill();
-    ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = 3;
-    if (typeof ctx.stroke === 'function') ctx.stroke();
-
-    // 4. Front 8-point rounded starburst body with radial gloss gradient
-    let bodyFill = palette.faceMid;
+    // 2. Soft radial booster underglow
+    let haloFill = palette.haloInner;
     if (typeof ctx.createRadialGradient === 'function') {
-      const grad = ctx.createRadialGradient(x - r * 0.25, y - r * 0.3, r * 0.1, x, y, r);
+      const haloGrad = ctx.createRadialGradient(x, y, r * 0.2, x, y, r * 1.38);
+      haloGrad.addColorStop(0, palette.haloInner);
+      haloGrad.addColorStop(1, palette.haloOuter);
+      haloFill = haloGrad;
+    }
+    drawCircle(ctx, x, y, r * 1.35, haloFill);
+
+    // 3. 3D beveled coin/shield edge thickness + side extrusion controlled by Math.sin(spinPhase)
+    drawEllipseSafe(ctx, x + depthShiftX, y + 7, rx, r, palette.edge, '#091e3a', 3);
+
+    // Reeded coin edge notches along the visible depth side
+    if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function') {
+      ctx.beginPath();
+      for (let i = -3; i <= 3; i++) {
+        const angle = (i * Math.PI) / 9;
+        const edgeX = x + Math.cos(angle) * rx * (depthShiftX >= 0 ? 0.94 : -0.94);
+        const edgeY = y + Math.sin(angle) * r * 0.88;
+        ctx.moveTo(edgeX, edgeY);
+        ctx.lineTo(edgeX + depthShiftX * 0.85, edgeY + 6);
+      }
+      ctx.strokeStyle = '#091e3a';
+      ctx.lineWidth = 1.8;
+      if (typeof ctx.stroke === 'function') ctx.stroke();
+    }
+
+    // 4. Outer metallic 3D coin rim + inner 8-point starburst medallion
+    drawEllipseSafe(ctx, x, y, rx, r, palette.rim, '#091e3a', 3);
+
+    let faceFill = palette.faceMid;
+    if (typeof ctx.createRadialGradient === 'function') {
+      const grad = ctx.createRadialGradient(x - rx * 0.24, y - r * 0.28, r * 0.08, x, y, r);
       grad.addColorStop(0, palette.faceTop);
-      grad.addColorStop(0.58, palette.faceMid);
+      grad.addColorStop(0.56, palette.faceMid);
       grad.addColorStop(1, palette.faceBot);
-      bodyFill = grad;
+      faceFill = grad;
     } else if (typeof ctx.createLinearGradient === 'function') {
       const grad = ctx.createLinearGradient(x, y - r, x, y + r);
       grad.addColorStop(0, palette.faceTop);
-      grad.addColorStop(0.58, palette.faceMid);
+      grad.addColorStop(0.56, palette.faceMid);
       grad.addColorStop(1, palette.faceBot);
-      bodyFill = grad;
+      faceFill = grad;
     }
-    traceRoundedStarPolygon(ctx, x, y, r, r * 0.80, 8);
-    ctx.fillStyle = bodyFill;
+    traceRoundedStarPolygon(ctx, x, y, rx * 0.92, rx * 0.74, r * 0.92, r * 0.74, 8);
+    ctx.fillStyle = faceFill;
     if (typeof ctx.fill === 'function') ctx.fill();
 
-    // Crisp white inner rim + thick ink-blue outer contour
-    traceRoundedStarPolygon(ctx, x, y, r * 0.91, r * 0.72, 8);
+    // Crisp white inner rim + outer ink-blue contour
+    traceRoundedStarPolygon(ctx, x, y, rx * 0.85, rx * 0.68, r * 0.85, r * 0.68, 8);
     ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 3.5;
-    if (typeof ctx.stroke === 'function') ctx.stroke();
-
-    traceRoundedStarPolygon(ctx, x, y, r, r * 0.80, 8);
-    ctx.strokeStyle = '#091e3a';
     ctx.lineWidth = 3;
     if (typeof ctx.stroke === 'function') ctx.stroke();
 
-    // 5. Diagonal top glossy shine
-    drawEllipseSafe(ctx, x - r * 0.24, y - r * 0.28, r * 0.28, r * 0.16, 'rgba(255, 255, 255, 0.45)');
+    // 5. Dynamic sliding diagonal glossy sheen across rotating surface
+    const sheenX = x + Math.sin(spinPhase * 0.8) * rx * 0.26 - rx * 0.14;
+    drawEllipseSafe(ctx, sheenX, y - r * 0.30, rx * 0.30, r * 0.15, 'rgba(255, 255, 255, 0.48)');
 
-    // 6. Plump arcade Typography (extrusion stroke FIRST, crisp bright fill SECOND)
+    // 6. Plump perspective-scaled arcade typography (extrusion stroke FIRST, crisp bright fill SECOND)
     const label = item.label || formatShortMultiplier(val);
-    const fontSize = Math.max(20, Math.round(r * 0.78));
+    const fontSize = Math.max(22, Math.round(r * 0.78));
+    ctx.save();
+    ctx.translate(x, y + 1);
+    if (typeof ctx.scale === 'function') {
+      ctx.scale(Math.max(0.62, flip), 1);
+    }
     ctx.font = `900 ${fontSize}px "Titan One", "Lilita One", "Rubik", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = 7;
-    ctx.strokeText(label, x, y + 3);
-    ctx.lineWidth = 5.5;
-    ctx.strokeText(label, x, y + 1);
+    ctx.lineWidth = 7.5;
+    ctx.strokeText(label, 0, 2);
+    ctx.lineWidth = 6;
+    ctx.strokeText(label, 0, 0);
     ctx.fillStyle = palette.text;
-    ctx.fillText(label, x, y + 1);
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
 
     ctx.restore();
   }
 
-  function drawGoldenWing(ctx, anchorX, anchorY, dir, wingLen, wingH) {
+  function drawFeatheredWing3D(ctx, anchorX, anchorY, dir, wingLen, wingH, flapRad) {
+    ctx.save();
+    ctx.translate(anchorX, anchorY);
+    ctx.rotate(dir * flapRad);
     ctx.beginPath();
     if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function') {
-      ctx.moveTo(anchorX, anchorY - wingH * 0.2);
-      ctx.lineTo(anchorX + dir * wingLen, anchorY - wingH * 0.82);
-      ctx.lineTo(anchorX + dir * wingLen * 0.78, anchorY - wingH * 0.1);
-      ctx.lineTo(anchorX + dir * wingLen * 0.92, anchorY + wingH * 0.25);
-      ctx.lineTo(anchorX + dir * wingLen * 0.56, anchorY + wingH * 0.56);
-      ctx.lineTo(anchorX, anchorY + wingH * 0.35);
+      ctx.moveTo(0, -wingH * 0.18);
+      ctx.lineTo(dir * wingLen, -wingH * 0.84);
+      ctx.lineTo(dir * wingLen * 0.78, -wingH * 0.08);
+      ctx.lineTo(dir * wingLen * 0.94, wingH * 0.28);
+      ctx.lineTo(dir * wingLen * 0.58, wingH * 0.58);
+      ctx.lineTo(0, wingH * 0.36);
       if (typeof ctx.closePath === 'function') ctx.closePath();
     } else if (typeof ctx.arc === 'function') {
-      ctx.arc(anchorX + dir * wingLen * 0.45, anchorY, Math.max(4, wingH * 0.45), 0, Math.PI * 2);
+      ctx.arc(dir * wingLen * 0.45, 0, Math.max(4, wingH * 0.45), 0, Math.PI * 2);
     }
-    ctx.fillStyle = '#fde047';
+    ctx.fillStyle = '#ffffff';
     if (typeof ctx.fill === 'function') ctx.fill();
     ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = 2.6;
+    ctx.lineWidth = 2.8;
     if (typeof ctx.stroke === 'function') ctx.stroke();
+
+    // Inner silver-blue wing feather shadow line
+    if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function') {
+      ctx.beginPath();
+      ctx.moveTo(dir * wingLen * 0.14, 0);
+      ctx.lineTo(dir * wingLen * 0.72, -wingH * 0.35);
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 2;
+      if (typeof ctx.stroke === 'function') ctx.stroke();
+    }
+    ctx.restore();
   }
 
   function drawRailMysteryChest3D(ctx, screenX, screenY, item, nowMs) {
-    const baseR = Number(item.renderRadius) || 40;
-    const pulse = 1 + 0.05 * Math.sin(nowMs / 150);
-    const r = Math.max(38, Math.min(48, baseR)) * pulse;
-    const bobY = Math.sin(nowMs / 160 + (item.id || 1)) * 2.8;
+    const baseR = Number(item.renderRadius) || 42;
+    const spinPhase =
+      typeof item.spinPhase === 'number'
+        ? item.spinPhase
+        : (nowMs / 1000) * 4.2 + (item.id || 1);
+    const flip = Math.max(0.68, 0.78 + 0.22 * Math.abs(Math.cos(spinPhase * 0.65)));
+    const depthShiftX = Math.sin(spinPhase * 0.85) * Math.max(4, baseR * 0.16);
+    const flapRad = Math.sin(spinPhase * 1.5) * 0.16;
+    const bobY = Math.sin(spinPhase * 1.3) * 4;
+    const r = Math.max(38, Math.min(48, baseR));
     const x = screenX;
     const y = screenY + bobY;
 
     ctx.save();
     ctx.lineJoin = 'round';
 
-    // Perspective oval shadow
-    drawEllipseSafe(ctx, x, screenY + r * 0.95, r * 1.15, Math.max(5, r * 0.30), 'rgba(0, 0, 0, 0.52)');
+    // Contact shadow right on the rail under Mystery Case
+    drawEllipseSafe(ctx, x, y + r * 1.15 - bobY * 0.35, r * 0.92, Math.max(5, r * 0.28), 'rgba(0, 0, 0, 0.5)');
 
-    // Radiant emerald-gold portal halo
-    drawCircle(ctx, x, y, r * 1.32, 'rgba(74, 222, 128, 0.36)');
+    // Emerald-gold radial portal underglow
+    let glowFill = 'rgba(74, 222, 128, 0.44)';
+    if (typeof ctx.createRadialGradient === 'function') {
+      const grad = ctx.createRadialGradient(x, y, r * 0.2, x, y, r * 1.45);
+      grad.addColorStop(0, 'rgba(74, 222, 128, 0.50)');
+      grad.addColorStop(1, 'rgba(74, 222, 128, 0)');
+      glowFill = grad;
+    }
+    drawCircle(ctx, x, y, r * 1.42, glowFill);
 
-    // Symmetrical left & right golden wings
-    const boxW = r * 1.82;
-    const boxH = r * 1.24;
-    drawGoldenWing(ctx, x - boxW * 0.44, y - boxH * 0.04, -1, r * 0.62, r * 0.68);
-    drawGoldenWing(ctx, x + boxW * 0.44, y - boxH * 0.04, 1, r * 0.62, r * 0.68);
+    // Flapping white wings on left & right in authentic Super Sneakers / Mystery Box style
+    const boxW = r * 1.84 * flip;
+    const boxH = r * 1.28;
+    drawFeatheredWing3D(ctx, x - boxW * 0.44, y - boxH * 0.04, -1, r * 0.66, r * 0.70, flapRad);
+    drawFeatheredWing3D(ctx, x + boxW * 0.44, y - boxH * 0.04, 1, r * 0.66, r * 0.70, flapRad);
 
-    // Emerald 3D case shifted +6px down for depth
+    // 3D emerald-gold Mystery Case body (+7px deep bottom bevel & horizontal turn side)
     const bx = x - boxW / 2;
     const by = y - boxH / 2;
     if (typeof ctx.fillRect === 'function') {
       ctx.fillStyle = '#064e3b';
-      ctx.fillRect(bx, by + 6, boxW, boxH);
+      ctx.fillRect(bx + depthShiftX, by + 7, boxW, boxH);
       if (typeof ctx.strokeRect === 'function') {
         ctx.strokeStyle = '#091e3a';
         ctx.lineWidth = 3;
-        ctx.strokeRect(bx, by + 6, boxW, boxH);
+        ctx.strokeRect(bx + depthShiftX, by + 7, boxW, boxH);
       }
 
       let bodyFill = '#16a34a';
@@ -955,8 +1037,11 @@
       ctx.fillStyle = bodyFill;
       ctx.fillRect(bx, by, boxW, boxH);
 
+      // Golden chest trim band + inner white gloss border + dark #091e3a contour
+      ctx.fillStyle = '#facc15';
+      ctx.fillRect(bx + 2, by + 2, boxW - 4, Math.max(7, boxH * 0.2));
       if (typeof ctx.strokeRect === 'function') {
-        ctx.strokeStyle = '#bbf7d0';
+        ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 2.5;
         ctx.strokeRect(bx + 2.5, by + 2.5, boxW - 5, boxH - 5);
         ctx.strokeStyle = '#091e3a';
@@ -967,18 +1052,18 @@
       drawEllipseSafe(ctx, x, y, boxW * 0.5, boxH * 0.5, '#16a34a', '#091e3a', 3);
     }
 
-    // Golden 3-point crown on top of the chest
+    // Golden 3-point royal crown on top of chest
     ctx.beginPath();
     if (typeof ctx.moveTo === 'function' && typeof ctx.lineTo === 'function') {
       const crownBaseY = by + 2;
-      const cw = boxW * 0.46;
-      const ch = r * 0.36;
+      const cw = boxW * 0.48;
+      const ch = r * 0.38;
       ctx.moveTo(x - cw * 0.5, crownBaseY);
-      ctx.lineTo(x - cw * 0.58, crownBaseY - ch * 0.85);
+      ctx.lineTo(x - cw * 0.58, crownBaseY - ch * 0.86);
       ctx.lineTo(x - cw * 0.22, crownBaseY - ch * 0.42);
       ctx.lineTo(x, crownBaseY - ch);
       ctx.lineTo(x + cw * 0.22, crownBaseY - ch * 0.42);
-      ctx.lineTo(x + cw * 0.58, crownBaseY - ch * 0.85);
+      ctx.lineTo(x + cw * 0.58, crownBaseY - ch * 0.86);
       ctx.lineTo(x + cw * 0.5, crownBaseY);
       if (typeof ctx.closePath === 'function') ctx.closePath();
     } else if (typeof ctx.arc === 'function') {
@@ -987,23 +1072,24 @@
     ctx.fillStyle = '#fde047';
     if (typeof ctx.fill === 'function') ctx.fill();
     ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = 2.6;
+    ctx.lineWidth = 2.8;
     if (typeof ctx.stroke === 'function') ctx.stroke();
 
-    // Diagonal glass gloss
-    drawEllipseSafe(ctx, x - boxW * 0.2, by + boxH * 0.24, boxW * 0.24, boxH * 0.12, 'rgba(255, 255, 255, 0.36)');
+    // Sliding diagonal glass sheen
+    const sheenX = x + Math.sin(spinPhase * 0.7) * boxW * 0.18 - boxW * 0.14;
+    drawEllipseSafe(ctx, sheenX, by + boxH * 0.26, boxW * 0.24, boxH * 0.12, 'rgba(255, 255, 255, 0.38)');
 
-    // Bold "ЗАБРАТЬ" lettering
-    const fontSize = Math.max(15, Math.min(20, Math.round(r * 0.44)));
+    // Crisp 3D "ЗАБРАТЬ" plate lettering
+    const fontSize = Math.max(15, Math.min(20, Math.round(r * 0.45)));
     ctx.font = `900 ${fontSize}px "Titan One", "Lilita One", "Rubik", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = '#091e3a';
-    ctx.lineWidth = 6;
-    ctx.strokeText('ЗАБРАТЬ', x, y + 3);
+    ctx.lineWidth = 6.5;
+    ctx.strokeText('ЗАБРАТЬ', x, y + 4);
     ctx.fillStyle = '#ffffff';
-    ctx.fillText('ЗАБРАТЬ', x, y + 3);
+    ctx.fillText('ЗАБРАТЬ', x, y + 4);
 
     ctx.restore();
   }
@@ -1025,8 +1111,8 @@
     if (hasActiveStake) {
       for (const item of activeCoinTokens) {
         if (item.resolved) continue;
-        const screenX = (Number(item.xNorm) || 0.5) * width;
-        const screenY = (Number(item.yNorm) || 0.5) * height;
+        const screenX = typeof item.x === 'number' ? item.x : (Number(item.xNorm) || 0.5) * width;
+        const screenY = typeof item.y === 'number' ? item.y : (Number(item.yNorm) || 0.5) * height;
         if (item.kind === 'cashout' || item.kind === 'exit') {
           drawRailMysteryChest3D(ctx, screenX, screenY, item, nowMs);
         } else {
@@ -1044,7 +1130,7 @@
       const py = sp.y + sp.vy * (age / 16);
       ctx.save();
       ctx.globalAlpha = Math.max(0, 1 - t);
-      drawCircle(ctx, px, py, sp.size * (1 - t * 0.5), sp.color, '#091e3a', 1);
+      drawStarSpark(ctx, px, py, sp.size * (1 - t * 0.45), (sp.rot || 0) + age * 0.014, sp.color);
       ctx.restore();
       aliveSparks.push(sp);
     }
@@ -1055,7 +1141,7 @@
   function rollLockedCoinSpec(nowMs = Date.now()) {
     if (nextExitSpawnAtMs > 0 && nowMs >= nextExitSpawnAtMs) {
       exitSpawnToggle = !exitSpawnToggle;
-      nextExitSpawnAtMs = nowMs + 8000 + Math.floor(Math.random() * 2001);
+      nextExitSpawnAtMs = nowMs + EXIT_SPAWN_MIN_MS + Math.floor(Math.random() * (EXIT_SPAWN_MAX_MS - EXIT_SPAWN_MIN_MS + 1));
       return {
         kind: exitSpawnToggle ? 'cashout' : 'exit',
         value: 0,
@@ -1083,6 +1169,8 @@
           }
         : rollLockedCoinSpec(nowMs);
 
+    const screenW = Number(window.innerWidth) || 1280;
+    const screenH = Number(window.innerHeight) || 720;
     const xNorm =
       typeof options.xNorm === 'number'
         ? options.xNorm
@@ -1094,7 +1182,7 @@
         ? options.yNorm
         : typeof cluster.yNorm === 'number'
           ? cluster.yNorm
-          : 0.40;
+          : 0.42;
     const lane =
       typeof options.lane === 'number'
         ? options.lane
@@ -1105,6 +1193,8 @@
             : xNorm > 0.57
               ? 2
               : 1;
+    const x = Number((xNorm * screenW).toFixed(2));
+    const y = Number((yNorm * screenH).toFixed(2));
     const gridX = typeof cluster.gridX === 'number' ? cluster.gridX : xNorm * SAMPLER_W;
     const gridY = typeof cluster.gridY === 'number' ? cluster.gridY : yNorm * SAMPLER_H;
     const rawCoinRadius =
@@ -1112,20 +1202,36 @@
         ? options.coinRadius
         : typeof cluster.coinRadius === 'number'
           ? cluster.coinRadius
-          : 16;
-    const baseRenderRadius = Math.max(26, Math.min(43, rawCoinRadius * 1.65));
+          : 18;
+    const baseRenderRadius = Math.max(29, Math.min(46, rawCoinRadius * 1.65));
     const renderRadius =
       spec.kind === 'cashout' || spec.kind === 'exit'
-        ? Number(Math.max(38, Math.min(48, baseRenderRadius * 1.18)).toFixed(1))
+        ? Number(Math.max(38, Math.min(48, baseRenderRadius * 1.12)).toFixed(1))
         : Number(baseRenderRadius.toFixed(1));
 
+    const initVy = Number(
+      Math.max(screenH * 0.16, screenH * (0.16 + Math.max(0, yNorm - 0.35) * 0.72)).toFixed(2)
+    );
+    const initVx = Number(((xNorm - 0.5) * 0.45 * initVy).toFixed(2));
+    const id = nextCoinTokenId++;
+
     const token = {
-      id: nextCoinTokenId++,
+      id,
       kind: spec.kind,
       value: spec.value,
       tier: spec.tier,
       label: spec.label,
       lane,
+      x,
+      y,
+      vx: initVx,
+      vy: initVy,
+      spawnX: x,
+      spawnY: y,
+      prevMatchX: x,
+      prevMatchY: y,
+      prevMatchMs: nowMs,
+      lastTickMs: nowMs,
       gridX,
       gridY,
       xNorm: Number(xNorm.toFixed(4)),
@@ -1133,6 +1239,9 @@
       coinRadius: rawCoinRadius,
       renderRadius,
       diameterPx: Number((renderRadius * 2).toFixed(1)),
+      spinPhase: Number((((nowMs / 1000) * 4.2 + id * 0.9) % (Math.PI * 200)).toFixed(4)),
+      coasting: false,
+      staticDetached: false,
       spawnedAtMs: nowMs,
       lastMatchedMs: nowMs,
       missingSinceMs: 0,
@@ -1301,7 +1410,7 @@
         const gridY = yNorm * SAMPLER_H;
         const lane = xNorm < 0.43 ? 0 : xNorm > 0.57 ? 2 : 1;
         const coinRadius = Number(Math.max((bboxW * (cssW / w)) / 2, (bboxH * (cssH / h)) / 2).toFixed(1));
-        const renderRadius = Number(Math.max(26, Math.min(43, coinRadius * 1.65)).toFixed(1));
+        const renderRadius = Number(Math.max(29, Math.min(46, coinRadius * 1.65)).toFixed(1));
 
         blobs.push({
           gridX: Number(gridX.toFixed(2)),
@@ -1329,6 +1438,8 @@
       return [];
     }
 
+    const screenW = Number(window.innerWidth) || 1280;
+    const screenH = Number(window.innerHeight) || 720;
     const list = Array.isArray(blobs) ? blobs : [];
     const normalized = list.map((b) => {
       const xNorm = typeof b.xNorm === 'number' ? b.xNorm : 0.5;
@@ -1336,7 +1447,7 @@
       const gridX = typeof b.gridX === 'number' ? b.gridX : xNorm * SAMPLER_W;
       const gridY = typeof b.gridY === 'number' ? b.gridY : yNorm * SAMPLER_H;
       const coinRadius = typeof b.coinRadius === 'number' ? b.coinRadius : Math.max(12, Math.min(26, ((b.diameterPx || 32) / 2)));
-      const renderRadius = typeof b.renderRadius === 'number' ? b.renderRadius : Math.max(26, Math.min(43, coinRadius * 1.65));
+      const renderRadius = typeof b.renderRadius === 'number' ? b.renderRadius : Math.max(29, Math.min(46, coinRadius * 1.65));
       return {
         ...b,
         gridX,
@@ -1355,15 +1466,30 @@
     for (const token of activeCoinTokens) {
       if (token.resolved) continue;
 
+      const dt = token.lastTickMs > 0 && nowMs > token.lastTickMs ? Math.min(0.1, (nowMs - token.lastTickMs) / 1000) : 0;
+      token.lastTickMs = nowMs;
+      token.spinPhase = (token.spinPhase || 0) + dt * 4.2;
+
+      const curX = typeof token.x === 'number' ? token.x : token.xNorm * screenW;
+      const curY = typeof token.y === 'number' ? token.y : token.yNorm * screenH;
+      const vx = typeof token.vx === 'number' ? token.vx : 0;
+      const vy = typeof token.vy === 'number' ? token.vy : screenH * 0.25;
+      const predX = curX + vx * dt;
+      const predY = curY + vy * dt;
+      const predGridX = (predX / screenW) * SAMPLER_W;
+      const predGridY = (predY / screenH) * SAMPLER_H;
+
+      // Narrow forward search cone strictly ahead (dy from -2 to +18 from predicted position; never jump back to previous coin)
       let bestIdx = -1;
       let bestDist = Infinity;
       for (let i = 0; i < normalized.length; i++) {
         if (used.has(i)) continue;
         const b = normalized[i];
-        const dx = Math.abs(b.gridX - token.gridX);
-        const dySigned = b.gridY - token.gridY;
-        if (dx <= 12 && dySigned >= -4 && dySigned <= 14) {
-          const score = (dySigned >= 0 ? 0 : 8) + Math.hypot(dx, dySigned * 0.85);
+        const dx = Math.abs(b.gridX - predGridX);
+        const dyFromPred = b.gridY - predGridY;
+        const dyFromCur = b.gridY - token.gridY;
+        if (dx <= 10 && dyFromPred >= -2 && dyFromPred <= 18 && dyFromCur >= -2) {
+          const score = Math.hypot(dx, dyFromPred);
           if (score < bestDist) {
             bestDist = score;
             bestIdx = i;
@@ -1374,44 +1500,92 @@
       if (bestIdx !== -1) {
         used.add(bestIdx);
         const b = normalized[bestIdx];
-        token.gridX = b.gridX;
-        token.gridY = b.gridY;
-        token.xNorm = Number(b.xNorm.toFixed(4));
-        token.yNorm = Number(b.yNorm.toFixed(4));
-        token.lane = b.lane;
-        token.coinRadius = b.coinRadius;
-        token.renderRadius =
+        const targetX = b.xNorm * screenW;
+        const targetY = b.yNorm * screenH;
+        const rawBaseR = Math.max(29, Math.min(46, b.renderRadius));
+        const targetRadius =
           token.kind === 'cashout' || token.kind === 'exit'
-            ? Number(Math.max(38, Math.min(48, b.renderRadius * 1.18)).toFixed(1))
-            : Number(Math.max(26, Math.min(43, b.renderRadius)).toFixed(1));
+            ? Number(Math.max(38, Math.min(48, rawBaseR * 1.12)).toFixed(1))
+            : Number(rawBaseR.toFixed(1));
+
+        // Measure actual velocity & guard against stationary yellow walls/roof signs after 200ms
+        const ageMs = nowMs - (token.spawnedAtMs || nowMs);
+        const mDt = token.prevMatchMs > 0 && nowMs > token.prevMatchMs ? Math.min(0.25, (nowMs - token.prevMatchMs) / 1000) : 0;
+        if (mDt > 0) {
+          const instVx = (targetX - (typeof token.prevMatchX === 'number' ? token.prevMatchX : curX)) / mDt;
+          const instVy = (targetY - (typeof token.prevMatchY === 'number' ? token.prevMatchY : curY)) / mDt;
+          token.vx = Number(Math.max(-220, Math.min(220, vx * 0.6 + instVx * 0.4)).toFixed(2));
+          const safeDownVy = Math.max(screenH * 0.12, Math.min(screenH * 0.85, instVy));
+          token.vy = Number((vy * 0.55 + safeDownVy * 0.45).toFixed(2));
+          token.prevMatchX = targetX;
+          token.prevMatchY = targetY;
+          token.prevMatchMs = nowMs;
+        }
+
+        const totalDownwardPx = targetY - (typeof token.spawnY === 'number' ? token.spawnY : curY);
+        if (ageMs >= STATIC_CHECK_AGE_MS && totalDownwardPx < screenH * 0.025) {
+          token.resolved = true;
+          token.staticDetached = true;
+          continue;
+        }
+
+        // Smooth Exponential Moving Average (EMA) locking
+        token.x = Number((curX + (targetX - curX) * 0.25).toFixed(2));
+        token.y = Number((curY + (targetY - curY) * 0.25).toFixed(2));
+        token.renderRadius = Number(((token.renderRadius || rawBaseR) + (targetRadius - (token.renderRadius || rawBaseR)) * 0.20).toFixed(2));
+        token.xNorm = Number((token.x / screenW).toFixed(4));
+        token.yNorm = Number((token.y / screenH).toFixed(4));
+        token.gridX = Number((token.xNorm * SAMPLER_W).toFixed(2));
+        token.gridY = Number((token.yNorm * SAMPLER_H).toFixed(2));
+        token.lane = token.xNorm < 0.43 ? 0 : token.xNorm > 0.57 ? 2 : 1;
+        token.coinRadius = b.coinRadius;
         token.diameterPx = Number((token.renderRadius * 2).toFixed(1));
         token.lastMatchedMs = nowMs;
         token.missingSinceMs = 0;
+        token.coasting = false;
         survivors.push(token);
       } else {
+        // Velocity Coasting + Grace Period 350ms (NEVER vanish mid-screen on edge-on coins or 1-3 occluded frames!)
         if (!token.missingSinceMs) {
           token.missingSinceMs = nowMs;
         }
-        // If coin vanished right inside Jake's pickup window on Jake's lane -> eaten by Jake!
-        if (token.yNorm >= 0.64 && token.yNorm <= 0.80 && token.lane === playerLane) {
-          token.resolved = true;
-          token.collected = true;
-          if (token.kind === 'cashout' || token.kind === 'exit') {
-            activeCoinTokens = [];
-            triggerInGameCashout();
-            return [];
+        const missingDurationMs = nowMs - token.missingSinceMs;
+        token.coasting = true;
+        token.x = Number((curX + vx * dt).toFixed(2));
+        token.y = Number((curY + vy * dt).toFixed(2));
+        const maxR = token.kind === 'cashout' || token.kind === 'exit' ? 48 : 46;
+        token.renderRadius = Number(Math.min(maxR, (token.renderRadius || 30) * (1 + 0.65 * dt)).toFixed(2));
+        token.xNorm = Number((token.x / screenW).toFixed(4));
+        token.yNorm = Number((token.y / screenH).toFixed(4));
+        token.gridX = Number((token.xNorm * SAMPLER_W).toFixed(2));
+        token.gridY = Number((token.yNorm * SAMPLER_H).toFixed(2));
+        token.lane = token.xNorm < 0.43 ? 0 : token.xNorm > 0.57 ? 2 : 1;
+        token.diameterPx = Number((token.renderRadius * 2).toFixed(1));
+
+        // Only collect or exit near/past bottom pickup zone at Jake's feet (y > 76%)
+        if (token.yNorm > 0.76) {
+          if (token.lane === playerLane) {
+            token.resolved = true;
+            token.collected = true;
+            if (token.kind === 'cashout' || token.kind === 'exit') {
+              activeCoinTokens = [];
+              triggerInGameCashout();
+              return [];
+            }
+            onMultiplierPickedUp(token, nowMs);
+            continue;
           }
-          onMultiplierPickedUp(token, nowMs);
+          if (token.yNorm > 0.88 || missingDurationMs >= GRACE_PERIOD_MS) {
+            token.resolved = true;
+            token.missed = true;
+            continue;
+          }
+          survivors.push(token);
           continue;
         }
-        // Past bottom screen edge -> silent miss
-        if (token.yNorm > 0.80) {
-          token.resolved = true;
-          token.missed = true;
-          continue;
-        }
-        // Clean miss outside pickup zone (> 90ms occlusion / lane departure) -> silent remove
-        if (nowMs - token.missingSinceMs >= 90) {
+
+        // Hold & keep coasting visibly mid-screen throughout 350ms Grace Period
+        if (missingDurationMs >= GRACE_PERIOD_MS) {
           token.resolved = true;
           token.missed = true;
           continue;
@@ -1422,19 +1596,22 @@
 
     activeCoinTokens = survivors;
 
-    if (activeCoinTokens.length < MAX_TRACKED_COINS && (activeCoinTokens.length === 0 || nowMs >= nextCoinLockAtMs)) {
+    // Spawn new objects strictly inside center track rails (x: 34%..66%, y: 35%..55%)
+    const dueForExit = nextExitSpawnAtMs > 0 && nowMs >= nextExitSpawnAtMs;
+    if (activeCoinTokens.length < MAX_TRACKED_COINS && (activeCoinTokens.length === 0 || dueForExit || nowMs >= nextCoinLockAtMs)) {
       let candidate = null;
-      for (let i = 0; i < normalized.length; i++) {
-        if (used.has(i)) continue;
-        const b = normalized[i];
-        if (b.yNorm < 0.34 || b.yNorm > 0.55) continue;
-        const farEnough = activeCoinTokens.every(
+      const inZone = normalized.filter((b, i) => {
+        if (used.has(i)) return false;
+        if (b.xNorm < 0.34 || b.xNorm > 0.66 || b.yNorm < 0.35 || b.yNorm > 0.55) return false;
+        return activeCoinTokens.every(
           (ex) => Math.hypot(b.gridX - ex.gridX, b.gridY - ex.gridY) >= 12
         );
-        if (farEnough) {
-          candidate = b;
-          break;
+      });
+      if (inZone.length > 0) {
+        if (dueForExit) {
+          inZone.sort((a, b) => Math.abs(a.lane - playerLane) - Math.abs(b.lane - playerLane));
         }
+        candidate = inZone[0];
       }
       if (candidate) {
         lockCoinToken(candidate, {}, nowMs);
@@ -2168,7 +2345,7 @@
     runLiveCredited = 0;
     currentMultiplier = 1.0;
     nextCoinLockAtMs = runStartMs + 250;
-    nextExitSpawnAtMs = runStartMs + 8000 + Math.floor(Math.random() * 2001);
+    nextExitSpawnAtMs = runStartMs + EXIT_SPAWN_MIN_MS + Math.floor(Math.random() * (EXIT_SPAWN_MAX_MS - EXIT_SPAWN_MIN_MS + 1));
 
     setMaskState({ masked: false, runActive: true, status: 'RUNNING' });
     setDisplaySafe(overlayCanvasEl, 'block');
@@ -2212,7 +2389,7 @@
       activeCoinTokens = [];
       lastLiveSamplerMs = 0;
       nextCoinLockAtMs = nowMs + 250;
-      nextExitSpawnAtMs = nowMs + 8000 + Math.floor(Math.random() * 2001);
+      nextExitSpawnAtMs = nowMs + EXIT_SPAWN_MIN_MS + Math.floor(Math.random() * (EXIT_SPAWN_MAX_MS - EXIT_SPAWN_MIN_MS + 1));
       persistState();
       setMaskState({ masked: false, runActive: true, status: 'RUNNING' });
       setDisplaySafe(overlayCanvasEl, 'block');
@@ -2311,7 +2488,7 @@
       runLiveCredited = 0;
       currentMultiplier = 1.0;
       lastLiveSamplerMs = 0;
-      nextExitSpawnAtMs = nowMs + 8000 + Math.floor(Math.random() * 2001);
+      nextExitSpawnAtMs = nowMs + EXIT_SPAWN_MIN_MS + Math.floor(Math.random() * (EXIT_SPAWN_MAX_MS - EXIT_SPAWN_MIN_MS + 1));
 
       if (slotState.autoPlayEnabled && slotState.balance > 0 && Number(slotState.bet) > 0) {
         activeBet = Math.min(slotState.balance, Number(slotState.bet) || 0);
@@ -2449,7 +2626,7 @@
 
   /**
    * Only allow REAL_INGAME_COIN_PICKUP to collect a tracked object once it has physically
-   * reached Jake's pickup zone (yNorm >= 0.62 && yNorm <= 0.80) on Jake's active lane.
+   * reached Jake's pickup zone (yNorm >= 0.68 && yNorm <= 0.86) on Jake's active lane.
    */
   function handleRealCoinPickup(nowMs = Date.now()) {
     if (currentPipelineState !== STATES.RUNNING_UNMASKED || !unityWorldMoving || !hasActiveStake) {
@@ -2457,7 +2634,7 @@
     }
 
     const matchingIdx = activeCoinTokens.findIndex(
-      (item) => !item.resolved && item.yNorm >= 0.62 && item.yNorm <= 0.80 && item.lane === playerLane
+      (item) => !item.resolved && item.yNorm >= 0.68 && item.yNorm <= 0.86 && item.lane === playerLane
     );
 
     if (matchingIdx !== -1) {
@@ -2481,6 +2658,9 @@
         pausedTotalMs += pauseDelta;
         for (const token of activeCoinTokens) {
           token.lastMatchedMs += pauseDelta;
+          token.lastTickMs += pauseDelta;
+          token.prevMatchMs += pauseDelta;
+          token.spawnedAtMs += pauseDelta;
           if (token.missingSinceMs > 0) {
             token.missingSinceMs += pauseDelta;
           }
@@ -2772,6 +2952,7 @@
     RISK_CONFIG,
     SAMPLER_W,
     SAMPLER_H,
+    GRACE_PERIOD_MS,
     formatMoney,
     formatShortMultiplier,
     getState: () => currentPipelineState,

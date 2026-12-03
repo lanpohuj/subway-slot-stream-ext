@@ -607,8 +607,10 @@ async function runTests() {
   env.postedMessages.length = 0;
   const cleanRoadBuf = new Uint8Array(64 * 64 * 4);
   fillRect64(cleanRoadBuf, 0, 0, 63, 63, 155, 120, 85);
+  fillRect64(cleanRoadBuf, 28, 22, 31, 25, 245, 200, 20); // real gold coin on center rail must NOT trigger crash
   const clearScan = env.windowObj.__subwaySlotCheckCanvasMotion(cleanRoadBuf, env.timers.getNow() + 60, 64, 64);
   assert.equal(clearScan.centerHasWhiteModal, false);
+  assert.equal(env.postedMessages.some((m) => m.data.type === 'RUN_CRASHED'), false, 'Center coins must NEVER trigger RUN_CRASHED');
   assert.ok(env.postedMessages.some((m) => m.data.type === 'UNITY_CENTER_CLEAR'));
   assert.ok(env.postedMessages.some((m) => m.data.type === 'RUN_STARTED'));
 

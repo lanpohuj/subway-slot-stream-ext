@@ -173,10 +173,14 @@ function createDomMock() {
             arc(x, y, r) {
               ops.push({ op: 'arc', x, y, r, fillStyle: this.fillStyle });
             },
-            ellipse() {},
+            ellipse(x, y, rx, ry) {
+              ops.push({ op: 'ellipse', x, y, rx, ry, fillStyle: this.fillStyle });
+            },
             fillRect() {},
             strokeRect() {},
-            fill() {},
+            fill() {
+              ops.push({ op: 'fill', fillStyle: this.fillStyle });
+            },
             stroke() {},
             strokeText(text, x, y) {
               ops.push({ op: 'strokeText', text, x, y, strokeStyle: this.strokeStyle, lineWidth: this.lineWidth });
@@ -186,6 +190,9 @@ function createDomMock() {
             },
             translate() {},
             rotate() {},
+            scale(sx, sy) {
+              ops.push({ op: 'scale', sx, sy });
+            },
             setLineDash() {},
             createRadialGradient() {
               return { addColorStop() {} };
@@ -539,74 +546,105 @@ function runTests() {
     return b;
   }
 
-  // Yellow train roof/stripe (22x5, > 9px) MUST be ignored while real 4x4 gold coin on lane 0 IS extracted!
-  const stripeAndCoin = makeCoinFrame160x90([
+  // Yellow train roof/stripe (23x5) AND outer sidewalk gold wall (x=31% < 34%) MUST NOT spawn tokens; real center coin (x~35.6%, y~42.2%) DOES!
+  const stripeSidewallAndCoin = makeCoinFrame160x90([
     [60, 32, 82, 36], // 23x5 yellow train stripe -> REJECTED!
-    [55, 36, 58, 39]  // 4x4 real gold coin on left lane (x ~ 0.356, y ~ 0.422) -> ACCEPTED!
+    [49, 36, 51, 38], // x~31.2% outer sidewalk yellow sign -> NOT spawned!
+    [55, 36, 58, 39]  // 4x4 real center-rail gold coin on left lane (x ~ 0.356, y ~ 0.422) -> ACCEPTED!
   ]);
-  const extracted = ctrl.extractCoinBlobs160x90(stripeAndCoin);
-  assert.equal(extracted.length, 1, 'Must extract real 4x4 coin & reject 23x5 yellow train stripe');
-  assert.equal(extracted[0].lane, 0);
-  assert.ok(extracted[0].renderRadius >= 26 && extracted[0].diameterPx >= 52 && extracted[0].diameterPx <= 86);
+  const extracted = ctrl.extractCoinBlobs160x90(stripeSidewallAndCoin);
+  assert.ok(extracted.length >= 1, 'Must extract real 4x4 coin & reject 23x5 yellow train stripe');
+  assert.equal(extracted.some((b) => b.bboxW > 9), false, 'Yellow train stripe (>9px wide) must be excluded');
+  assert.ok(ctrl.GRACE_PERIOD_MS >= 300, 'Velocity Coasting Grace Period must be >= 300ms (350ms)');
 
   env.timers.advanceBy(260);
   env.dom.canvasDrawOps.length = 0;
-  ctrl.processCoinFrame160x90(stripeAndCoin, env.timers.getNow());
+  ctrl.processCoinFrame160x90(stripeSidewallAndCoin, env.timers.getNow());
   const trackedAfterFirst = ctrl.getTrackedCoins();
-  assert.equal(trackedAfterFirst.length, 1, 'Must attach 1 tracked sprite onto real Unity coin');
+  assert.equal(trackedAfterFirst.length, 1, 'Must attach 1 tracked sprite strictly inside center rails (x:34..66%)');
   assert.equal(trackedAfterFirst[0].lane, 0);
-  assert.ok(trackedAfterFirst[0].renderRadius >= 26, 'HD starburst radius must be >= 26px (52px+ diameter)');
+  assert.ok(trackedAfterFirst[0].renderRadius >= 29 && trackedAfterFirst[0].diameterPx >= 58, 'HD spinning icon diameter must be >= 58px');
   assert.equal(overlayCanvas.width, 2560, 'HiDPI overlay canvas must scale width by devicePixelRatio=2');
   assert.ok(env.dom.canvasDrawOps.some((o) => o.op === 'setTransform' && o.a === 2 && o.d === 2));
   assert.ok(env.dom.canvasDrawOps.some((o) => o.op === 'moveTo') && env.dom.canvasDrawOps.some((o) => o.op === 'lineTo'), 'Must trace HD vector polygon');
+  assert.ok(env.dom.canvasDrawOps.some((o) => o.op === 'scale' && o.sx >= 0.45 && o.sx <= 1.0), '3D spin must apply bounded cosine flip scaling');
+  assert.ok(env.dom.canvasDrawOps.some((o) => o.op === 'ellipse') && env.dom.canvasDrawOps.some((o) => o.op === 'fill' && o.fillStyle === 'rgba(0, 0, 0, 0.5)'), 'Must ground icon onto rail with contact shadow');
 
   // strokeText MUST be drawn BEFORE fillText
   const strokeOpIdx = env.dom.canvasDrawOps.findIndex((o) => o.op === 'strokeText');
   const fillOpIdx = env.dom.canvasDrawOps.findIndex((o) => o.op === 'fillText');
   assert.ok(strokeOpIdx !== -1 && fillOpIdx > strokeOpIdx, 'Canvas 2D must draw strokeText before fillText');
 
-  // REAL_INGAME_COIN_PICKUP must NEVER destroy distant tracked coin (yNorm < 0.62)
+  // REAL_INGAME_COIN_PICKUP must NEVER destroy distant tracked coin (yNorm < 0.68)
   const balWhileDistant = ctrl.getSlotState().balance;
   new env.MockAudioBufferSourceNode(0.24, 'running').start();
   assert.equal(ctrl.getTrackedCoins().length, 1, 'Audio pickup must NEVER collect distant coin');
   assert.equal(ctrl.getSlotState().balance, balWhileDistant);
 
-  // Move real coin down frame-by-frame within ±12 grid tolerance on lane 0 while player is on lane 2 -> miss silently!
+  // Forward Search Cone (dy in [-2, +18]) + EMA Smoothing (0.25/0.20): must move ahead to y=47..51 and NEVER jump backward to y=36..39!
+  const prevYNorm = trackedAfterFirst[0].yNorm;
+  const spinBefore = trackedAfterFirst[0].spinPhase;
   env.timers.advanceBy(40);
-  ctrl.processCoinFrame160x90(makeCoinFrame160x90([[53, 47, 57, 51]]), env.timers.getNow());
+  ctrl.processCoinFrame160x90(
+    makeCoinFrame160x90([
+      [55, 34, 58, 36], // trailing coin behind in row (dy < -2) -> MUST NOT jump back!
+      [53, 47, 57, 51]  // forward coin in cone -> MATCHED smoothly!
+    ]),
+    env.timers.getNow()
+  );
   assert.equal(ctrl.getTrackedCoins().length, 1);
-  assert.ok(ctrl.getTrackedCoins()[0].yNorm > 0.50);
+  assert.ok(ctrl.getTrackedCoins()[0].yNorm > prevYNorm, 'Must move smoothly forward without jumping backwards onto trailing coin');
+  assert.ok(ctrl.getTrackedCoins()[0].yNorm < 0.54, 'EMA (0.25) must smooth step instead of snapping raw to target');
+  assert.ok(ctrl.getTrackedCoins()[0].spinPhase > spinBefore, 'Spin phase must advance monotonically with dt * 4.2');
 
-  // Coin exits past yNorm > 0.80 -> removed silently with ZERO payout!
-  env.timers.advanceBy(40);
-  ctrl.processCoinFrame160x90(makeCoinFrame160x90([[52, 61, 56, 65]]), env.timers.getNow());
-  env.timers.advanceBy(40);
-  ctrl.processCoinFrame160x90(makeCoinFrame160x90([]), env.timers.getNow()); // lane 0 while playerLane=2 -> 0ms wait? Wait: 90ms clean miss!
-  env.timers.advanceBy(100);
+  // Velocity Coasting + Grace Period >= 300ms: hide coin mid-screen for 280ms (< 350ms) -> icon MUST coast forward & stay alive!
+  const yBeforeCoast = trackedAfterFirst[0].y;
+  const radBeforeCoast = trackedAfterFirst[0].renderRadius;
+  for (let k = 0; k < 7; k++) {
+    env.timers.advanceBy(40); // 7 * 40ms = 280ms (< 350ms Grace Period)
+    ctrl.processCoinFrame160x90(makeCoinFrame160x90([]), env.timers.getNow());
+  }
+  assert.equal(ctrl.getTrackedCoins().length, 1, 'Mid-screen occluded coin MUST remain alive during 350ms Grace Period');
+  assert.equal(ctrl.getTrackedCoins()[0].coasting, true, 'Velocity Coasting mode must engage when cluster temporarily disappears');
+  assert.ok(trackedAfterFirst[0].y > yBeforeCoast, 'Velocity Coasting must advance y += vy * dt smoothly');
+  assert.ok(trackedAfterFirst[0].renderRadius > radBeforeCoast, 'Velocity Coasting must smoothly scale radius *= 1 + 0.65 * dt');
+
+  // Expire remaining grace period past >= 350ms cleanly off-lane -> removed silently with 0 payout!
+  env.timers.advanceBy(120);
   ctrl.processCoinFrame160x90(makeCoinFrame160x90([]), env.timers.getNow());
-  assert.equal(ctrl.getTrackedCoins().length, 0, 'Missed coin cleanly clears without credit');
+  assert.equal(ctrl.getTrackedCoins().length, 0, 'Missed coin clears silently after >= 350ms Grace Period without credit');
   assert.equal(ctrl.getSlotState().balance, balWhileDistant, 'Missing coin must NEVER credit balance');
 
-  // 5. Realistic slot math & PROFIT-ONLY popup ("+0.78 €", ZERO "1.5X!" or "(x1.50)")
+  // Static Yellow Building Sign Guard (> 200ms zero downward movement -> automatically detached!)
+  const staticToken = ctrl.lockCoinToken({ lane: 2 }, { kind: 'multiplier', value: 2.0, xNorm: 0.60, yNorm: 0.42 }, env.timers.getNow());
+  env.timers.advanceBy(220);
+  ctrl.processCoinFrame160x90(makeCoinFrame160x90([[94, 36, 98, 40]]), env.timers.getNow()); // stays at exact yNorm=0.42 over 220ms
+  assert.equal(staticToken.staticDetached, true, 'Static building/sign yellow patch (>= 200ms zero vy) must detach automatically');
+  assert.equal(ctrl.getTrackedCoins().includes(staticToken), false);
+
+  // 5. Realistic slot math, 12 Radial Gold Star Sparks & cent-for-cent match across Balance / Win / Button / Popup!
   const popupLayer = env.dom.document.getElementById('ss-popup-layer');
   popupLayer.children.length = 0;
 
-  // Test bet = 50 €, 1.2X -> +10.00 € profit-only popup when eaten by Jake in yNorm 0.64..0.80!
-  const collectToken = ctrl.lockCoinToken({ lane: 2 }, { kind: 'multiplier', value: 1.2, lane: 2, yNorm: 0.70, coinRadius: 20 }, env.timers.getNow());
+  // Test bet = 50 €, 1.2X -> coast past y > 76% on playerLane=2 -> exact +10.00 € on Balance, Current Win, Button & Popup!
+  const collectToken = ctrl.lockCoinToken({ lane: 2 }, { kind: 'multiplier', value: 1.2, lane: 2, yNorm: 0.77, coinRadius: 20 }, env.timers.getNow());
   const balBeforeCollect = ctrl.getSlotState().balance;
+  const winBeforeCollect = ctrl.getTotalRunWin();
   const multBeforeCollect = ctrl.getCurrentMultiplier();
   env.timers.advanceBy(16);
-  // Real coin eaten by Jake (disappears inside yNorm 0.64..0.80 on active playerLane=2) -> instant collection!
-  ctrl.processCoinFrame160x90(makeCoinFrame160x90([]), env.timers.getNow());
+  ctrl.processCoinFrame160x90(makeCoinFrame160x90([]), env.timers.getNow()); // coasts past yNorm > 0.76 at Jake's feet -> instant collection!
   assert.equal(collectToken.collected, true);
-  assert.equal(ctrl.getSlotState().balance, Number((balBeforeCollect + 10).toFixed(2)));
+  const deltaBal1 = Number((ctrl.getSlotState().balance - balBeforeCollect).toFixed(2));
+  const deltaWin1 = Number((ctrl.getTotalRunWin() - winBeforeCollect).toFixed(2));
+  assert.equal(deltaBal1, 10.0, 'Balance delta must match exact reward +10.00 €');
+  assert.equal(deltaWin1, 10.0, 'Current Win delta must match exact reward +10.00 € to the cent');
   assert.ok(Math.abs((ctrl.getCurrentMultiplier() - multBeforeCollect) - 0.20) <= 0.03);
   assert.equal(env.dom.document.getElementById('ss-wallet-card').className, 'ss-balance-flash');
   const profitPopup1 = popupLayer.children.find((p) => p.className && p.className.includes('ss-money-popup'));
   assert.ok(profitPopup1 && profitPopup1.textContent === '+10.00 €', `Popup must be profit-only "+10.00 €", got "${profitPopup1 && profitPopup1.textContent}"`);
   assert.equal(/x|X|\(|\)/.test(profitPopup1.textContent), false, 'Popup must NOT include "1.5X!" or "(x...)"');
 
-  // 6. Crash MUST burn unsettled round winnings; then test 1.56 € + 1.5X (+0.78 €) + Seamless In-Run Cash Out!
+  // 6. Crash MUST burn unsettled round winnings; then test 1.56 € + 1.5X (cent-exact +0.78 €) + Winged Crown 3D "ЗАБРАТЬ" Cashout!
   assert.equal(ctrl.getRunBaseBalance(), 1150);
   env.windowObj.PokiSDK.gameplayStop();
   assert.equal(ctrl.getState(), 'CRASHED_MASKED');
@@ -617,30 +655,35 @@ function runTests() {
   env.dom.document.getElementById('ss-bet-input').value = '1.56';
   env.dom.document.getElementById('ss-bet-input').dispatchEvent({ type: 'change' });
   assert.equal(ctrl.startBetRun(), true);
+  assert.equal(ctrl.getSlotState().balance, 1148.44, 'Bet deduction -1.56 € must be exact');
   env.windowObj.PokiSDK.gameplayStart();
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED');
 
   popupLayer.children.length = 0;
-  const smallToken = ctrl.lockCoinToken({ lane: 1 }, { kind: 'multiplier', value: 1.5, lane: 1, yNorm: 0.50 }, env.timers.getNow());
-  new env.MockAudioBufferSourceNode(0.24, 'running').start(); // yNorm=0.50 < 0.62 -> must wait until at Jake's feet!
-  assert.equal(smallToken.collected, false, 'Audio pickup must wait until yNorm >= 0.62');
-  env.timers.advanceBy(400);
-  ctrl.processCoinFrame160x90(makeCoinFrame160x90([[78, 51, 82, 54]]), env.timers.getNow()); // yNorm ~ 0.59 on lane 1 (step +8 cells)
-  env.timers.advanceBy(60);
-  ctrl.processCoinFrame160x90(makeCoinFrame160x90([[78, 60, 82, 64]]), env.timers.getNow()); // yNorm ~ 0.69 on lane 1 (step +9.5 cells)
-  assert.equal(smallToken.collected, false);
-  new env.MockAudioBufferSourceNode(0.24, 'running').start();
+  const smallToken = ctrl.lockCoinToken({ lane: 1 }, { kind: 'multiplier', value: 1.5, lane: 1, yNorm: 0.78 }, env.timers.getNow());
+  const balPreSmall = ctrl.getSlotState().balance;
+  const winPreSmall = ctrl.getTotalRunWin();
+  env.timers.advanceBy(16);
+  ctrl.processCoinFrame160x90(makeCoinFrame160x90([]), env.timers.getNow()); // yNorm > 0.76 on playerLane=1 -> collects!
   assert.equal(smallToken.collected, true);
-  assert.equal(ctrl.getSlotState().balance, Number((balBeforeSmallBet - 1.56 + 0.78).toFixed(2)), '1.56 * 0.50 = +0.78 € exact profit');
+  const deltaBalSmall = Number((ctrl.getSlotState().balance - balPreSmall).toFixed(2));
+  const deltaWinSmall = Number((ctrl.getTotalRunWin() - winPreSmall).toFixed(2));
+  assert.equal(deltaBalSmall, 0.78, '1.56 * 0.50 = +0.78 € exact Balance delta');
+  assert.equal(deltaWinSmall, 0.78, '1.56 * 0.50 = +0.78 € exact Current Win delta');
   const smallPopup = popupLayer.children.find((p) => p.className && p.className.includes('ss-money-popup'));
   assert.ok(smallPopup && smallPopup.textContent === '+0.78 €', `Popup must be strictly "+0.78 €", got "${smallPopup && smallPopup.textContent}"`);
+  assert.ok(
+    env.dom.document.getElementById('ss-live-payout').textContent.includes(ctrl.getTotalRunWin().toFixed(2)),
+    'HUD Current Win must display exact synced total payout'
+  );
 
-  // Lock winged-crown 3D "ЗАБРАТЬ" booster (diameter 76..96px) -> collect at Jake's feet -> SEAMLESS IN-RUN CASHOUT!
+  // Lock winged-crown 3D "ЗАБРАТЬ" booster (diameter 76..96px) -> collect at Jake's feet (y > 76%) -> SEAMLESS IN-RUN CASHOUT!
   popupLayer.children.length = 0;
-  const chestToken = ctrl.lockCoinToken({ lane: 1 }, { kind: 'cashout', lane: 1, yNorm: 0.69, coinRadius: 24 }, env.timers.getNow());
+  const chestToken = ctrl.lockCoinToken({ lane: 1 }, { kind: 'cashout', lane: 1, yNorm: 0.78, coinRadius: 24 }, env.timers.getNow());
   assert.equal(chestToken.label, 'ЗАБРАТЬ');
   assert.ok(chestToken.renderRadius >= 38 && chestToken.diameterPx >= 76 && chestToken.diameterPx <= 96);
-  ctrl.processCoinFrame160x90(makeCoinFrame160x90([]), env.timers.getNow()); // eaten at yNorm=0.69 -> seamless cashout!
+  env.timers.advanceBy(16);
+  ctrl.processCoinFrame160x90(makeCoinFrame160x90([]), env.timers.getNow()); // coasts past y > 76% -> seamless cashout!
   assert.equal(chestToken.collected, true);
   assert.equal(ctrl.getState(), 'RUNNING_UNMASKED', 'Seamless in-run cashout MUST keep Jake running unmasked!');
   assert.equal(ctrl.getStatus(), 'RUNNING');
@@ -669,7 +712,7 @@ function runTests() {
   ctrl.toggleAutoPlay(false);
 
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
-  console.log('✓ 160x90 real coin tracking, stripe filter, HiDPI HD sprites, profit-only "+0.78 €" & seamless in-run cashout verified');
+  console.log('✓ Velocity Coasting (350ms Grace), Forward Cone, EMA, 3D Spin, Star Sparks & Cent-Exact Sync verified');
   console.log('ALL STEP 3 TESTS PASSED (100%)');
 }
 

@@ -164,7 +164,15 @@ function createDomMock() {
             strokeText() {},
             translate() {},
             rotate() {},
+            scale() {},
+            setTransform() {},
+            moveTo() {},
+            lineTo() {},
+            closePath() {},
             setLineDash() {},
+            createRadialGradient() {
+              return { addColorStop() {} };
+            },
             createLinearGradient() {
               return { addColorStop() {} };
             },
@@ -586,9 +594,23 @@ function runTests() {
   env.timers.advanceBy(400);
   assert.ok(env.postedMessages.some((m) => m.data.action === 'TRIGGER_UNITY_KEY' && m.data.code === 'ArrowUp'));
 
+  // Verify Velocity Coasting Grace Period >= 300ms + pause preservation on resume
+  assert.ok(controller.GRACE_PERIOD_MS >= 300, 'Grace Period must be >= 300ms (350ms)');
+  const pausedToken = controller.lockCoinToken({ lane: 1 }, { kind: 'multiplier', value: 2.0, xNorm: 0.50, yNorm: 0.48 }, env.timers.getNow());
+  controller.syncCoinsWithRadar([], env.timers.getNow() + 50); // begins coasting while missing
+  assert.equal(pausedToken.coasting, true);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.windowObj.__subwaySlotCheckMotionAndModals(frozenBuf);
+  env.timers.advanceBy(600);
+  env.windowObj.__subwaySlotCheckMotionAndModals(movingBuf); // resume shifts missingSinceMs by pauseDelta!
+  assert.equal(controller.getTrackedCoins().includes(pausedToken), true, 'Pause must preserve Velocity Coasting Grace Period without premature deletion');
+
   autoPlayBtn.click();
   env.windowObj.postMessage({ source: 'SUBWAY_SLOT_UI', action: 'STOP_UNITY_START_WAIT' }, '*');
-  console.log('✓ Opening survival bot (600ms dodge + 400ms jump across restarts) & >3% motion reveal verified');
+  console.log('✓ Opening survival bot (600ms dodge + 400ms jump across restarts), >3% motion reveal & pause coasting verified');
   console.log('ALL STEP 2 TESTS PASSED (100%)');
 }
 
