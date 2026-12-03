@@ -566,26 +566,23 @@ async function runTests() {
   assert.ok(coinScan.coinClusters[1].diameterPx <= 52);
   console.log('✓ 96x54 real-time coin cluster extraction & depth scaling (22..52px) verified');
 
-  // 7. Verify HTMLCanvasElement.prototype.getContext preserveDrawingBuffer:true & AudioBufferSourceNode suspended guard
+  // 7. Verify HTMLCanvasElement.prototype.getContext preserveDrawingBuffer:true & ZERO Unity WebAudio / AudioBufferSourceNode hooks
+  assert.equal(
+    /AudioBufferSourceNode|wrappedStart|AUDIO_PATCHED_SYMBOL|installWebAudio|AudioContext/.test(pageHookCode),
+    false,
+    'page-hook.js must NOT hook AudioBufferSourceNode or intercept Unity WebAudio'
+  );
   const testCanvasInstance = new env.sandbox.HTMLCanvasElement();
   testCanvasInstance.getContext('webgl2', { alpha: false });
   assert.equal(env.getCapturedWebglAttrs().type, 'webgl2');
   assert.equal(env.getCapturedWebglAttrs().attrs.preserveDrawingBuffer, true, 'WebGL must patch preserveDrawingBuffer: true');
+  assert.equal(
+    env.windowObj.AudioBufferSourceNode.prototype.start,
+    env.MockAudioBufferSourceNode.prototype.start,
+    'AudioBufferSourceNode.prototype.start must remain completely unpatched'
+  );
 
   env.windowObj.PokiSDK.gameplayStart();
-  env.postedMessages.length = 0;
-  new env.MockAudioBufferSourceNode(0.24, 'suspended').start();
-  assert.equal(
-    env.postedMessages.some((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP'),
-    false,
-    'Suspended AudioContext must NEVER emit coin pickup or trigger autoplay error'
-  );
-  new env.MockAudioBufferSourceNode(0.24, 'running').start();
-  assert.equal(
-    env.postedMessages.some((m) => m.data.type === 'REAL_INGAME_COIN_PICKUP'),
-    true,
-    'Running AudioContext must emit coin pickup cleanly'
-  );
 
   // 8. Verify strict 0ms SaveMe/Score white box crash + curtain lock EVEN if gameplayStart fires until center clear!
   env.postedMessages.length = 0;

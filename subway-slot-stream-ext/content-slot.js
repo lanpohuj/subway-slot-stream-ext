@@ -573,7 +573,7 @@
   }
 
   function unlockSlotAudioOnGesture(event) {
-    if (event && event.isTrusted === false) {
+    if (!event || event.isTrusted !== true) {
       return;
     }
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
@@ -584,8 +584,15 @@
       if (!sfxContext) {
         sfxContext = new AudioCtor();
       }
-      if (sfxContext && sfxContext.state === 'suspended' && typeof sfxContext.resume === 'function') {
-        Promise.resolve(sfxContext.resume()).catch(() => {});
+      const ctx = sfxContext;
+      if (ctx) {
+        try {
+          if (ctx.state === 'suspended') {
+            ctx.resume().catch(() => {});
+          }
+        } catch (_) {
+          // Ignore resume errors
+        }
       }
     } catch (_) {
       // Ignore audio unlock errors

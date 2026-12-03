@@ -486,6 +486,11 @@ function runTests() {
   let env = bootEnvironment(sharedStorage);
   let ctrl = env.sandbox.__subwaySlotController;
   assert.equal(env.getAudioCtxCreateCount(), 0, 'Must NEVER create AudioContext before user gesture');
+  env.windowObj.dispatchEvent({ type: 'pointerdown', isTrusted: false });
+  env.windowObj.dispatchEvent({ type: 'keydown', key: 'a', code: 'KeyA' });
+  assert.equal(env.getAudioCtxCreateCount(), 0, 'Untrusted or synthetic events must NEVER create AudioContext');
+  env.windowObj.dispatchEvent({ type: 'pointerdown', isTrusted: true });
+  assert.equal(env.getAudioCtxCreateCount(), 1, 'Real trusted user gesture creates slot SFX AudioContext');
 
   assert.equal(ctrl.getSlotState().balance, 1200);
   assert.equal(env.dom.document.getElementById('ss-balance-value').textContent, 'БАЛАНС: 1 200.00 €');
@@ -575,10 +580,10 @@ function runTests() {
   const fillOpIdx = env.dom.canvasDrawOps.findIndex((o) => o.op === 'fillText');
   assert.ok(strokeOpIdx !== -1 && fillOpIdx > strokeOpIdx, 'Canvas 2D must draw strokeText before fillText');
 
-  // REAL_INGAME_COIN_PICKUP must NEVER destroy distant tracked coin (yNorm < 0.68)
+  // Distant tracked coin (yNorm < 0.68) must never prematurely vanish on message events
   const balWhileDistant = ctrl.getSlotState().balance;
-  new env.MockAudioBufferSourceNode(0.24, 'running').start();
-  assert.equal(ctrl.getTrackedCoins().length, 1, 'Audio pickup must NEVER collect distant coin');
+  env.windowObj.postMessage({ source: 'SUBWAY_SLOT_MAIN', type: 'REAL_INGAME_COIN_PICKUP', ts: env.timers.getNow() }, '*');
+  assert.equal(ctrl.getTrackedCoins().length, 1, 'Pickup signal must NEVER collect distant coin');
   assert.equal(ctrl.getSlotState().balance, balWhileDistant);
 
   // Forward Search Cone (dy in [-2, +18]) + EMA Smoothing (0.25/0.20): must move ahead to y=47..51 and NEVER jump backward to y=36..39!

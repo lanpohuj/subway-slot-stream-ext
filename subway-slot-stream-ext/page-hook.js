@@ -9,7 +9,6 @@
   const MAIN_SOURCE = 'SUBWAY_SLOT_MAIN';
   const UI_SOURCE = 'SUBWAY_SLOT_UI';
   const HOOKED_SYMBOL = Symbol('SUBWAY_SLOT_POKI_PROXY');
-  const AUDIO_PATCHED_SYMBOL = Symbol('SUBWAY_SLOT_AUDIO_PATCHED');
   const WEBGL_ATTR_SYMBOL = Symbol('SUBWAY_SLOT_WEBGL_ATTR');
 
   window.__ssBlockUnitySpace = true;
@@ -67,33 +66,6 @@
     }
   }
 
-  const trackedAudioContexts = new Set();
-  const trackedGainNodes = new Set();
-  const savedGainValues = new WeakMap();
-  let audioMuted = false;
-  let hasUserAudioGesture = false;
-
-  const markUserGesture = () => {
-    hasUserAudioGesture = true;
-    if (!audioMuted) {
-      for (const ctx of trackedAudioContexts) {
-        if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-          try {
-            Promise.resolve(ctx.resume()).catch(() => {});
-          } catch (_) {
-            // Ignore
-          }
-        }
-      }
-    }
-  };
-  markUserGesture.__ssAllowSpaceInUI = true;
-  for (const evtType of ['pointerdown', 'mousedown', 'keydown']) {
-    if (typeof window.addEventListener === 'function') {
-      window.addEventListener(evtType, markUserGesture, true);
-    }
-  }
-
   let isRunning = false;
   let waitingForUnityStart = false;
   let backgroundRecoveryActive = false;
@@ -110,7 +82,6 @@
   let prevFrameCleanForMotion = false;
   let lastMotionScanMs = 0;
   let frozenMs = 0;
-  let lastCoinEmitMs = 0;
   let lastCanvasDownMs = 0;
 
   window.__ssCenterWhiteModal = false;
@@ -249,162 +220,6 @@
         target.addEventListener('mousedown', rapidClickHandler, true);
         target.addEventListener('pointerdown', rapidClickHandler, true);
       }
-    }
-  }
-
-  function registerGainNode(gainNode) {
-    if (!gainNode || !gainNode.gain) {
-      return gainNode;
-    }
-    trackedGainNodes.add(gainNode);
-    if (audioMuted) {
-      if (!savedGainValues.has(gainNode)) {
-        savedGainValues.set(gainNode, gainNode.gain.value);
-      }
-      gainNode.gain.value = 0;
-    }
-    return gainNode;
-  }
-
-  function muteUnityAudio() {
-    audioMuted = true;
-    for (const gainNode of trackedGainNodes) {
-      if (gainNode && gainNode.gain) {
-        if (!savedGainValues.has(gainNode)) {
-          savedGainValues.set(gainNode, gainNode.gain.value);
-        }
-        gainNode.gain.value = 0;
-      }
-    }
-    for (const ctx of trackedAudioContexts) {
-      if (ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
-        try {
-          Promise.resolve(ctx.suspend()).catch(() => {});
-        } catch (_) {
-          // Ignore
-        }
-      }
-    }
-    emitMainMessage('AUDIO_MUTED', { muted: true });
-  }
-
-  function unmuteUnityAudio() {
-    audioMuted = false;
-    for (const gainNode of trackedGainNodes) {
-      if (gainNode && gainNode.gain && savedGainValues.has(gainNode)) {
-        gainNode.gain.value = savedGainValues.get(gainNode);
-        savedGainValues.delete(gainNode);
-      }
-    }
-    if (hasUserAudioGesture) {
-      for (const ctx of trackedAudioContexts) {
-        if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-          try {
-            Promise.resolve(ctx.resume()).catch(() => {});
-          } catch (_) {
-            // Ignore
-          }
-        }
-      }
-    }
-    emitMainMessage('AUDIO_MUTED', { muted: false });
-  }
-
-  function installWebAudioHook() {
-    for (const ctorName of ['AudioContext', 'webkitAudioContext']) {
-      const OriginalCtor = window[ctorName];
-      if (typeof OriginalCtor !== 'function' || OriginalCtor[AUDIO_PATCHED_SYMBOL]) {
-        continue;
-      }
-
-      if (OriginalCtor.prototype && typeof OriginalCtor.prototype.createGain === 'function') {
-        const origCreateGain = OriginalCtor.prototype.createGain;
-        if (!origCreateGain[AUDIO_PATCHED_SYMBOL]) {
-          const wrappedCreateGain = function (...args) {
-            return registerGainNode(origCreateGain.apply(this, args));
-          };
-          wrappedCreateGain[AUDIO_PATCHED_SYMBOL] = true;
-          try {
-            OriginalCtor.prototype.createGain = wrappedCreateGain;
-          } catch (_) {
-            // Fallback
-          }
-        }
-      }
-
-      const proxiedCtor = new Proxy(OriginalCtor, {
-        get(target, prop, receiver) {
-          if (prop === AUDIO_PATCHED_SYMBOL) {
-            return true;
-          }
-          return Reflect.get(target, prop, receiver);
-        },
-        construct(target, args, newTarget) {
-          const ctx = Reflect.construct(target, args, newTarget);
-          trackedAudioContexts.add(ctx);
-
-          if (ctx && typeof ctx.createGain === 'function' && !ctx.createGain[AUDIO_PATCHED_SYMBOL]) {
-            const origInstanceCreateGain = ctx.createGain.bind(ctx);
-            const wrappedInstanceCreateGain = function (...gainArgs) {
-              return registerGainNode(origInstanceCreateGain(...gainArgs));
-            };
-            wrappedInstanceCreateGain[AUDIO_PATCHED_SYMBOL] = true;
-            try {
-              ctx.createGain = wrappedInstanceCreateGain;
-            } catch (_) {
-              // Ignore
-            }
-          }
-
-          if (audioMuted && ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
-            try {
-              Promise.resolve(ctx.suspend()).catch(() => {});
-            } catch (_) {
-              // Ignore
-            }
-          }
-          return ctx;
-        }
-      });
-
-      try {
-        window[ctorName] = proxiedCtor;
-      } catch (_) {
-        // Ignore
-      }
-    }
-  }
-
-  function installWebAudioCoinHook() {
-    const SourceCtor = window.AudioBufferSourceNode;
-    const proto = SourceCtor && SourceCtor.prototype;
-    if (!proto || typeof proto.start !== 'function' || proto.start[AUDIO_PATCHED_SYMBOL]) {
-      return;
-    }
-
-    const origStart = proto.start;
-    const wrappedStart = function (...args) {
-      try {
-        if (this && this.context && this.context.state === 'running') {
-          const dur = this.buffer ? Number(this.buffer.duration) : 0;
-          if (isRunning && window.__ssIsActuallyRunning && dur > 0.04 && dur < 0.65) {
-            const now = Date.now();
-            if (now - lastCoinEmitMs >= 450) {
-              lastCoinEmitMs = now;
-              emitMainMessage('REAL_INGAME_COIN_PICKUP', { ts: now, duration: dur });
-            }
-          }
-        }
-      } catch (_) {
-        // Ignore
-      }
-      return origStart.apply(this, args);
-    };
-    wrappedStart[AUDIO_PATCHED_SYMBOL] = true;
-    try {
-      proto.start = wrappedStart;
-    } catch (_) {
-      // Ignore
     }
   }
 
@@ -1300,10 +1115,6 @@
       clickHoverboardClose();
     } else if (data.action === 'TRIGGER_UNITY_KEY') {
       dispatchUnityKey(data);
-    } else if (data.action === 'MUTE_UNITY_AUDIO') {
-      muteUnityAudio();
-    } else if (data.action === 'UNMUTE_UNITY_AUDIO') {
-      unmuteUnityAudio();
     }
   });
 
@@ -1314,17 +1125,10 @@
   window.__subwaySlotRunRadarScan = runMotionAndRadarScan;
   window.__subwaySlotIsRunning = () => isRunning;
   window.__subwaySlotIsWaitingStart = () => waitingForUnityStart;
-  window.__subwaySlotAudioControl = {
-    mute: muteUnityAudio,
-    unmute: unmuteUnityAudio,
-    isMuted: () => audioMuted
-  };
 
   applyInitialIdleMask();
   seedInfiniteInventory();
   installCanvasDoubleClickGuard();
-  installWebAudioHook();
-  installWebAudioCoinHook();
   installWebGLPreservePatch();
   installConsoleAndUnityLoaderHooks();
   installPokiSdkTrap();
